@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import prisma from '../config/db.js';
 import { isGlobalAdmin } from '../utils/roles.js';
 import { targetService } from '../services/target.service.js';
+import { countProjectStatuses } from './project.controller.js';
 
 /**
  * Master Dashboard — per-module organization-wide endpoints.
@@ -29,11 +30,7 @@ import { targetService } from '../services/target.service.js';
  */
 
 // ── Status vocabularies (case-insensitive against free-text VarChar columns) ──
-const PROJECT_ACTIVE = ['active', 'in_progress', 'in-progress', 'ongoing'];
 const PROJECT_COMPLETED = ['completed', 'complete', 'done', 'closed'];
-const PROJECT_ONHOLD = ['on-hold', 'on_hold', 'onhold', 'paused', 'hold'];
-const PROJECT_CANCELLED = ['cancelled', 'canceled'];
-const PROJECT_PLANNING = ['planning', 'planned', 'new', 'draft', 'not started', 'not_started', 'todo', 'backlog'];
 
 const TICKET_RESOLVED = ['resolved', 'closed', 'done', 'completed'];
 const CRITICAL_LEVELS = ['critical', 'urgent', 'high'];
@@ -168,35 +165,11 @@ export const getMasterProjects = async (req: Request, res: Response) => {
       if (!prev || b.endDate.getTime() > prev.getTime()) sprintEndByProject.set(b.projectId, b.endDate);
     }
 
-    // 10 live status counts — this tally MIRRORS the table's derivedStatus so the
-    // cards and the per-row badges always agree. The 8 health buckets are
-    // mutually exclusive (archived › completed › cancelled › on-hold › delayed ›
-    // at-risk › planning › on-track) and sum to `total`; `active` is the raw
-    // "being worked on" count and intentionally overlaps the schedule buckets.
-    const now = new Date();
-    const todayUTC = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
-    const daysToEnd = (end: Date) =>
-      Math.round((Date.UTC(end.getUTCFullYear(), end.getUTCMonth(), end.getUTCDate()) - todayUTC) / 86400000);
-
-    let active = 0, onTrack = 0, atRisk = 0, delayed = 0, onHold = 0,
-      planning = 0, completed = 0, archived = 0, cancelled = 0;
-    for (const p of statusOwnerRows) {
-      const s = (p.status || '').toLowerCase();
-      if (PROJECT_ACTIVE.includes(s)) active++;
-      if (p.is_archived) { archived++; continue; }
-      if (PROJECT_COMPLETED.includes(s)) { completed++; continue; }
-      if (PROJECT_CANCELLED.includes(s)) { cancelled++; continue; }
-      if (PROJECT_ONHOLD.includes(s)) { onHold++; continue; }
-      const end = sprintEndByProject.get(p.id);
-      if (end) {
-        const d = daysToEnd(end);
-        if (d < 0) { delayed++; continue; }
-        if (d <= 7) { atRisk++; continue; }
-      }
-      if (PROJECT_PLANNING.includes(s)) { planning++; continue; }
-      onTrack++;
-    }
-    const total = statusOwnerRows.length;
+    // 10 live status counts from each project's SAVED status (archived wins) — the
+    // same rule as the Development Projects tabs and the Projects Overview PDF, so
+    // all three agree. Never derived from dates. The nine buckets are mutually
+    // exclusive and sum to `total`.
+    const stats = countProjectStatuses(statusOwnerRows);
 
     const userName = new Map(userRows.map((u) => [u.id, u.name]));
 
@@ -355,7 +328,7 @@ export const getMasterProjects = async (req: Request, res: Response) => {
     return res.status(200).json({
       success: true,
       data: {
-        stats: { total, active, onTrack, atRisk, delayed, onHold, planning, completed, archived, cancelled },
+        stats,
         charts: {
           statusDistribution: distribution(statusOwnerRows, 'status'),
           pmWorkload,
