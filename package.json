@@ -15,6 +15,9 @@
     "test:messages": "npx tsx src/routes.directMessages.authz.selfcheck.ts",
     "test:ai": "npx tsx src/aiAssistant.selfcheck.ts",
     "test:projects": "npx tsx src/routes.projects.userLeak.selfcheck.ts",
+    "test:project-report": "npx tsx src/routes.projects.report.selfcheck.ts",
+    "test:project-create": "npx tsx src/routes.projects.create.selfcheck.ts",
+    "test:project-status-counts": "npx tsx src/projectStatusCounts.selfcheck.ts",
     "test:push": "npx tsx src/services/push.service.selfcheck.ts"
   },
   "prisma": {

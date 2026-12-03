@@ -8,6 +8,7 @@ import {
   restoreProject,
   deleteProject,
   getProjectMembers,
+  getProjectsReport,
   addProjectMember,
   updateProjectMemberRole,
   removeProjectMember,
@@ -46,6 +47,8 @@ router.get('/', authenticate, getProjects);
 // Global Analytics (must be before /:id routes). Authenticate-only: it powers the
 // always-visible Development dashboard home and is membership-scoped per caller.
 router.get('/global/analytics', authenticate, getGlobalAnalytics);
+// Projects Overview report (must be before /:id). Same visibility scope as GET /.
+router.get('/report', checkPermission('project.view'), getProjectsReport);
 router.get('/global/developer-performance', authenticate, checkPermission('project.developer_performance'), getDeveloperPerformance);
 
 // Only global Admins can create projects, which is enforced in createProject

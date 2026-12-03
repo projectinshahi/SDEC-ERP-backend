@@ -2,7 +2,7 @@ import { Request, Response } from 'express';
 import prisma from '../config/db.js';
 import { activityService } from '../services/activity.service.js';
 import { calculateSprintStatus, calculateWorkingDays, calculateTeamCapacity } from './kanban.controller.js';
-import { isGlobalAdmin, isDeveloperRole } from '../utils/roles.js';
+import { isGlobalAdmin, isDeveloperRole, hasGlobalAdminRole } from '../utils/roles.js';
 
 /**
  * Helper to fetch a project with its members and format it for the frontend
@@ -69,6 +69,31 @@ export function normalizeProjectStatus(raw?: string | null): string {
   const key = String(raw ?? '').trim().toLowerCase().replace(/[\s_]+/g, '-');
   return PROJECT_STATUS_SYNONYMS[key] || (PROJECT_STATUS_LABELS[key] ? key : 'active');
 }
+/**
+ * A project's SAVED-status bucket: archived wins, otherwise its normalised stored
+ * status — never derived from dates. Mirrors the frontend's projectTabBucket
+ * (erp-frontend lib/projects/projectStatus.ts), which the Development Projects tabs
+ * and the Projects Overview PDF count by; the Master Dashboard cards use this.
+ */
+export function projectStatusBucket(p: { status?: string | null; is_archived?: boolean | null }): string {
+  return p.is_archived ? 'archived' : normalizeProjectStatus(p.status);
+}
+
+export interface ProjectStatusCounts {
+  total: number; active: number; onTrack: number; atRisk: number; delayed: number;
+  onHold: number; planning: number; completed: number; archived: number; cancelled: number;
+}
+const STATUS_COUNT_KEY: Record<string, keyof ProjectStatusCounts> = {
+  active: 'active', 'on-track': 'onTrack', delayed: 'delayed', 'on-hold': 'onHold', completed: 'completed',
+  archived: 'archived', planning: 'planning', 'at-risk': 'atRisk', cancelled: 'cancelled',
+};
+/** Projects per saved-status bucket. The nine buckets are mutually exclusive and sum to `total`. */
+export function countProjectStatuses(rows: ReadonlyArray<{ status?: string | null; is_archived?: boolean | null }>): ProjectStatusCounts {
+  const c: ProjectStatusCounts = { total: rows.length, active: 0, onTrack: 0, atRisk: 0, delayed: 0, onHold: 0, planning: 0, completed: 0, archived: 0, cancelled: 0 };
+  for (const p of rows) c[STATUS_COUNT_KEY[projectStatusBucket(p)]]++;
+  return c;
+}
+
 /** True when `raw` names a real status (normalizeProjectStatus falls back to 'active' for anything else). */
 export function isKnownProjectStatus(raw: string): boolean {
   const key = raw.trim().toLowerCase().replace(/[\s_]+/g, '-');
@@ -120,20 +145,20 @@ const toUTCDate = (ymd: string | null): Date | null => (ymd ? new Date(`${ymd}T0
 const minDate = (a: Date | null, b: Date | null): Date | null => (!a ? b : !b ? a : (a.getTime() <= b.getTime() ? a : b));
 const maxDate = (a: Date | null, b: Date | null): Date | null => (!a ? b : !b ? a : (a.getTime() >= b.getTime() ? a : b));
 
+/**
+ * The projects a caller may see: global admins (Super Admin bypass) → every project;
+ * everyone else → only projects they are a member of. Shared by the project list and
+ * the Projects Overview report so the two can never drift apart.
+ */
+function visibleProjectsWhere(req: Request) {
+  const userRole = ((req as any).userRole || '').toLowerCase();
+  return isGlobalAdmin(userRole) ? undefined : { project_members: { some: { user_id: (req as any).userId } } };
+}
+
 export const getProjects = async (req: Request, res: Response) => {
   try {
-    const userId = (req as any).userId;
-    const userRole = ((req as any).userRole || '').toLowerCase();
-
-    // Super Admin bypass
-    const isSuperAdmin = isGlobalAdmin(userRole);
-
     const dbProjects = await prisma.projects.findMany({
-      where: isSuperAdmin ? undefined : {
-        project_members: {
-          some: { user_id: userId }
-        }
-      },
+      where: visibleProjectsWhere(req),
       include: {
         // Only the identity fields formatProject serializes — not whole users rows
         // (password hash, reset tokens, …) for every member of every project. This
@@ -157,8 +182,13 @@ export const getProjects = async (req: Request, res: Response) => {
 export const createProject = async (req: Request, res: Response) => {
   try {
 
-    const { name, description, status, startDate, members, owner_id, memberDetails, category } = req.body as any;
+    const { name, description, status, startDate, endDate, members, owner_id, memberDetails, category } = req.body as any;
     if (!name) return res.status(400).json({ success: false, message: 'Project Name is required' });
+    // End Date: same rule + storage as updateProject, checked against the start date actually stored.
+    const start = startDate || new Date().toISOString().split('T')[0];
+    if (endDate && new Date(endDate) < new Date(start)) {
+      return res.status(400).json({ success: false, message: 'End date must be on or after start date' });
+    }
 
     const catRes = await resolveCategoryName(category);
     if ('error' in catRes) return res.status(400).json({ success: false, message: catRes.error });
@@ -196,7 +226,8 @@ export const createProject = async (req: Request, res: Response) => {
         description: description || '',
         status: status || 'active',
         category: catRes.name,
-        startDate: startDate || new Date().toISOString().split('T')[0],
+        startDate: start,
+        endDate: endDate || null,
         owner_id: owner_id ? Number(owner_id) : null,
         project_members: {
           create: finalMembers.map(m => ({
@@ -480,6 +511,43 @@ export const getProjectMembers = async (req: Request, res: Response) => {
   } catch (error) {
     console.error('Error fetching project members:', error);
     res.status(500).json({ error: 'Failed to fetch project members' });
+  }
+};
+
+/**
+ * GET /projects/report — the data behind the consolidated "Projects Overview Report"
+ * PDF: EVERY project the caller may see (same scope as GET /projects — never
+ * narrowed by the page's search, status tab or category), in one query.
+ *
+ * Assignees = each project's members MINUS anyone holding a global-admin role
+ * (Admin/SuperAdmin sit on projects for administrative access, not as developers).
+ * Identified by role, never by name/email. Read-only: nothing is written.
+ */
+export const getProjectsReport = async (req: Request, res: Response) => {
+  try {
+    const projects = await prisma.projects.findMany({
+      where: visibleProjectsWhere(req),
+      select: {
+        id: true, name: true, description: true, status: true, is_archived: true, category: true,
+        startDate: true, endDate: true, updatedAt: true,
+        project_members: { select: { user: { select: { name: true, role: true } } } },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    res.status(200).json({
+      projects: projects.map(({ project_members, ...p }) => ({
+        ...p,
+        assignees: project_members
+          .map((pm) => pm.user)
+          .filter((u) => u && !hasGlobalAdminRole(u.role))
+          .map((u) => u.name)
+          .sort((a, b) => a.localeCompare(b)),
+      })),
+    });
+  } catch (error) {
+    console.error('Error building projects report:', error);
+    res.status(500).json({ error: 'Failed to build projects report' });
   }
 };
 
