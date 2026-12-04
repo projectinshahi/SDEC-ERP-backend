@@ -62,6 +62,8 @@ const attendance = [
   { ...row('2026-09-15', 'present', 7, '10:00:00', '17:00:00'), employee_id: 12 },
 ];
 
+const HOLIDAY_COLUMN_SELECTED_DIRECTLY = /,\s*(holiday_)?name\s+FROM\s+company_holidays/i;
+
 let writes = 0;
 const prisma = (await import('./config/db.js')).default as any;
 prisma.$executeRawUnsafe = async () => { writes++; return 0; };
@@ -80,6 +82,10 @@ prisma.$queryRawUnsafe = async (sql: string, ...args: any[]): Promise<any[]> => 
     return attendance.filter((r) => r.employee_id === Number(args[0]) && r.date_ymd >= args[1] && r.date_ymd <= args[2]);
   }
   if (sql.includes('FROM company_holidays')) {
+    // company_holidays has drifted: production's column is holiday_name, the dev DB's
+    // is name. Selecting either one directly fails (42703) on the other shape; emulate
+    // that so the monthly view's 500 in production can't come back.
+    if (HOLIDAY_COLUMN_SELECTED_DIRECTLY.test(sql)) throw Object.assign(new Error('column "name" does not exist'), { code: '42703' });
     return holidays.filter((h) => !(sql.includes('is_optional = false') && h.optional) && h.d >= args[0] && h.d <= args[1]);
   }
   if (sql.includes('FROM leaves')) return [];
@@ -179,6 +185,15 @@ const monthly = (q: string, userId?: number) => get(`/api/hr/attendance/monthly?
   const nov = await monthly('employeeId=12&month=2026-11', 2);
   ok(nov.status === 200 && nov.body.notJoined === false && nov.body.days[0]?.date === '2026-11-01' && nov.body.days.length === 30,
     '5e a month after joining lists every date');
+}
+
+// ── 7. December 2026 (the production 500: holiday query vs drifted column) ──
+{
+  const dec = await monthly('employeeId=10&month=2026-12', 2);
+  ok(dec.status === 200 && dec.body.notJoined === false && dec.body.days.length === 31 && dec.body.days[0]?.date === '2026-12-01',
+    '7a December 2026 returns 200 with every date (holiday query works on the production column name)');
+  const decNew = await monthly('employeeId=12&month=2026-12', 2);
+  ok(decNew.status === 200 && decNew.body.days.length === 31, '7b December 2026 for an employee who joined earlier (Oct 14) lists the full month');
 }
 
 ok(writes === 0, '6 the endpoint never writes');
