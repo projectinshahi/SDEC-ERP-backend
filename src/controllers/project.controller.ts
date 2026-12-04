@@ -550,25 +550,28 @@ export const getProjectMembers = async (req: Request, res: Response) => {
  * PDF: EVERY project the caller may see (same scope as GET /projects — never
  * narrowed by the page's search, status tab or category), in one query.
  *
+ * Completed projects are left out: the NORMALISED status is checked (so 'done',
+ * 'closed', 'complete' are caught too), in JS rather than a DB filter because
+ * stored spellings vary. Archived projects that aren't completed stay in.
+ *
  * Assignees = each project's members MINUS anyone holding a global-admin role
  * (Admin/SuperAdmin sit on projects for administrative access, not as developers).
  * Identified by role, never by name/email. Read-only: nothing is written.
  */
 export const getProjectsReport = async (req: Request, res: Response) => {
   try {
-    const projects = await prisma.projects.findMany({
+    const projects = (await prisma.projects.findMany({
       where: visibleProjectsWhere(req),
       select: {
-        id: true, name: true, description: true, status: true, is_archived: true, category: true,
-        startDate: true, endDate: true, updatedAt: true,
+        id: true, name: true, status: true, is_archived: true, endDate: true,
         project_members: { select: { user: { select: { name: true, role: true } } } },
       },
       orderBy: { createdAt: 'desc' },
-    });
+    })).filter((p) => normalizeProjectStatus(p.status) !== 'completed');
 
     // Each project's LATEST status transition and its reason (null when that
     // transition had none — an older reason is never borrowed). Only the ids
-    // already visible above are looked up, so the scope can't widen. One query.
+    // visible AND included above are looked up, so the scope can't widen. One query.
     const transitions = projects.length
       ? await prisma.activity_logs.findMany({
           where: { project_id: { in: projects.map((p) => p.id) }, type: 'project_status_changed' },
@@ -582,10 +585,11 @@ export const getProjectsReport = async (req: Request, res: Response) => {
     }
 
     res.status(200).json({
-      projects: projects.map(({ project_members, ...p }) => ({
-        ...p,
+      // Fields picked explicitly: the payload is exactly what the PDF prints.
+      projects: projects.map((p) => ({
+        id: p.id, name: p.name, status: p.status, is_archived: p.is_archived, endDate: p.endDate,
         statusChangeReason: latestReason.get(p.id) ?? null,
-        assignees: project_members
+        assignees: p.project_members
           .map((pm) => pm.user)
           .filter((u) => u && !hasGlobalAdminRole(u.role))
           .map((u) => u.name)

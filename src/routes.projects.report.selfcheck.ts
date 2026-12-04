@@ -6,7 +6,10 @@
  * over HTTP with a stubbed DB. Covers: visibility scope identical to GET /projects
  * (members see only their projects, Admin/SuperAdmin see all), admin exclusion by
  * ROLE (incl. multi-role "Developer, Admin"), query params never narrow the set,
- * one DB query per request (no N+1), nulls not fabricated, project.view required.
+ * one DB query per request (no N+1), nulls not fabricated, project.view required,
+ * completed projects (incl. synonyms like 'done') excluded while archived
+ * non-completed ones stay, reasons looked up only for included projects, and the
+ * removed columns (description / category / startDate / updatedAt) never sent.
  */
 process.env.AUTH_TOKEN_SECRET ||= 'projects-report-selfcheck-secret-0123456789abcdef';
 process.env.NODE_ENV ||= 'test';
@@ -32,6 +35,7 @@ const USERS: Record<number, { name: string; role: string }> = {
   6: { name: 'Admin Fan', role: 'Developer' },
   7: { name: 'Dual Hat', role: 'Developer, Admin' },
   8: { name: 'Guest', role: 'Guest' },
+  9: { name: 'Finisher', role: 'Developer' },
 };
 type P = { name: string; status: string; is_archived: boolean; description: string | null; category: string | null; startDate: string | null; endDate: string | null; members: number[] };
 const PROJECTS: Record<string, P> = {
@@ -40,6 +44,8 @@ const PROJECTS: Record<string, P> = {
   many: { name: 'Crew', status: 'delayed', is_archived: false, description: 'd3', category: 'CRM', startDate: null, endDate: null, members: [1, 5, 7, 2, 3, 4, 6] },
   adminOnly: { name: 'Empty', status: 'planning', is_archived: false, description: '', category: null, startDate: '2026-04-01', endDate: '2026-05-01', members: [1, 5] },
   old: { name: 'Old', status: 'completed', is_archived: true, description: 'gone', category: null, startDate: null, endDate: null, members: [3] },
+  shipped: { name: 'Shipped', status: 'done', is_archived: false, description: 'd6', category: 'ERP', startDate: null, endDate: '2026-02-01', members: [2, 9] },
+  shelved: { name: 'Shelved', status: 'on-hold', is_archived: true, description: 'd7', category: null, startDate: null, endDate: null, members: [3] },
 };
 const UPDATED = new Date('2026-07-08T10:00:00.000Z');
 
@@ -54,11 +60,15 @@ prisma.$queryRawUnsafe = async (sql: string, ...args: any[]): Promise<any[]> => 
 };
 let findManyCalls = 0;
 let lastWhere: any = 'unset';
+let lastSelect: any = null;
 Object.defineProperty(prisma, 'projects', {
   value: {
-    findMany: async ({ where }: any) => {
+    // Returns EVERY column regardless of `select` — so the payload check below
+    // proves the controller drops the removed fields itself.
+    findMany: async ({ where, select }: any) => {
       findManyCalls++;
       lastWhere = where;
+      lastSelect = select;
       const uid = where?.project_members?.some?.user_id;
       return Object.entries(PROJECTS)
         .filter(([, p]) => where === undefined || p.members.includes(uid))
@@ -80,8 +90,10 @@ const LOGS = [
   { project_id: 'two', created_at: new Date('2026-06-03'), id: 4, metadata: { fromStatus: 'active', toStatus: 'on-hold', reason: null } },
   { project_id: 'many', created_at: new Date('2026-06-03'), id: 5, metadata: { reason: MAL_REASON } },
   { project_id: 'many', created_at: new Date('2026-06-03'), id: 6, metadata: null }, // same instant, newer id → wins
-  { project_id: 'old', created_at: new Date('2026-06-04'), id: 7, metadata: { reason: '  Superseded by v2  ' } },
+  { project_id: 'old', created_at: new Date('2026-06-04'), id: 7, metadata: { reason: 'completed secret' } },
   { project_id: 'adminOnly', created_at: new Date('2026-06-05'), id: 8, metadata: { reason: 'admin-only secret' } },
+  { project_id: 'shipped', created_at: new Date('2026-06-06'), id: 9, metadata: { reason: 'done secret' } },
+  { project_id: 'shelved', created_at: new Date('2026-06-07'), id: 10, metadata: { reason: '  Superseded by v2  ' } },
 ];
 let logCalls = 0;
 let lastLogWhere: any = null;
@@ -118,15 +130,16 @@ try {
   // Scope — a developer gets exactly the projects they are a member of.
   findManyCalls = 0;
   const dev = await get(2);
-  ok(dev.status === 200 && ids(dev) === 'many,one,two', 'developer → only own projects (not adminOnly / old)');
+  ok(dev.status === 200 && ids(dev) === 'many,one,two', 'developer → only own projects (not adminOnly / old; own "done" project excluded)');
   ok(lastWhere?.project_members?.some?.user_id === 2, 'membership scope applied in the query');
   ok(findManyCalls === 1, 'one DB query for the whole report (no N+1)');
-  ok(ids(await get(3)) === 'many,old,two', 'archived project included when the caller can see it');
+  ok(ids(await get(3)) === 'many,shelved,two', 'archived non-completed project included; archived completed one excluded');
 
-  // Admin / SuperAdmin → every project.
+  // Admin / SuperAdmin → every project except completed ones.
   const admin = await get(1);
-  ok(admin.status === 200 && ids(admin) === 'adminOnly,many,old,one,two' && lastWhere === undefined, 'Admin → all projects');
-  ok(ids(await get(5)) === 'adminOnly,many,old,one,two', 'SuperAdmin → all projects');
+  ok(admin.status === 200 && ids(admin) === 'adminOnly,many,one,shelved,two' && lastWhere === undefined,
+    'Admin → all projects except completed ("completed" + synonym "done")');
+  ok(ids(await get(5)) === 'adminOnly,many,one,shelved,two', 'SuperAdmin → all projects except completed');
 
   // Page filters never narrow the report.
   ok(ids(await get(2, '/report?search=Solo&status=active&category=ERP&page=2&limit=1')) === 'many,one,two',
@@ -140,26 +153,37 @@ try {
 
   // Fields come from the record; missing values stay null (the PDF prints "Not set").
   const one = row(admin, 'one');
-  ok(one?.name === 'Solo' && one.status === 'active' && one.category === 'ERP' && one.description === 'd1'
-    && one.startDate === '2026-01-05' && one.endDate === '2026-03-31' && one.is_archived === false
-    && one.updatedAt === UPDATED.toISOString(), 'name / status / category / description / dates / updatedAt from the record');
-  const two = row(admin, 'two');
-  ok(two?.endDate === null && two.description === null && two.category === null, 'missing due date / description / category → null');
-  ok(row(admin, 'old')?.is_archived === true && row(admin, 'old')?.status === 'completed', 'is_archived passed through; archived project keeps its real status');
+  ok(one?.name === 'Solo' && one.status === 'active' && one.endDate === '2026-03-31' && one.is_archived === false,
+    'name / status / due date / is_archived from the record');
+  ok(row(admin, 'two')?.endDate === null, 'missing due date → null');
+  ok(row(admin, 'shelved')?.is_archived === true && row(admin, 'shelved')?.status === 'on-hold', 'is_archived passed through; archived project keeps its real status');
   ok(one && !('project_members' in one) && !JSON.stringify(admin.json).includes('"role"'), 'no member roles / raw rows leaked');
 
-  // Access.
+  // Removed columns: never selected, never sent (the stub returns them anyway).
+  const KEYS = 'assignees,endDate,id,is_archived,name,status,statusChangeReason';
+  ok(admin.json.projects.every((p: any) => Object.keys(p).sort().join(',') === KEYS), `payload keys are exactly ${KEYS}`);
+  ok(['description', 'category', 'startDate', 'updatedAt'].every((k) => !(k in lastSelect)), 'description / category / startDate / updatedAt not selected');
+
   // Status Change Reason = the LATEST transition's reason, scoped to visible projects.
   ok(row(admin, 'one')?.statusChangeReason === 'Client approved.', 'latest transition reason (not an older one)');
   ok(row(admin, 'two')?.statusChangeReason === null, 'latest transition without a reason → null (older reason never borrowed)');
   ok(row(admin, 'many')?.statusChangeReason === null, 'same timestamp → higher id is the latest');
-  ok(row(admin, 'old')?.statusChangeReason === 'Superseded by v2', 'reason trimmed; archived project included');
+  ok(row(admin, 'shelved')?.statusChangeReason === 'Superseded by v2', 'reason trimmed; archived non-completed project included');
   ok(row(admin, 'adminOnly')?.statusChangeReason === 'admin-only secret', 'admin sees reasons on every project');
   logCalls = 0;
   const devReport = await get(2);
   ok(logCalls === 1 && JSON.stringify([...lastLogWhere.project_id.in].sort()) === '["many","one","two"]',
-    'reasons looked up in ONE query, only for the visible projects');
+    'reasons looked up in ONE query, only for the visible INCLUDED projects (own "done" project skipped)');
   ok(!JSON.stringify(devReport.json).includes('admin-only secret'), 'no reason from a project the caller cannot see');
+  await get(1);
+  ok(JSON.stringify([...lastLogWhere.project_id.in].sort()) === '["adminOnly","many","one","shelved","two"]',
+    'admin: completed projects never queried for reasons');
+  ok(!JSON.stringify(admin.json).includes('completed secret') && !JSON.stringify(admin.json).includes('done secret'),
+    'no reason from a completed project leaks');
+  logCalls = 0;
+  const finisher = await get(9);
+  ok(finisher.status === 200 && finisher.json?.projects?.length === 0 && logCalls === 0,
+    'only completed projects visible → empty report, no reason query');
   LOGS.splice(5, 1); // drop the null-metadata row → the Malayalam reason becomes the latest
   ok(row(await get(1), 'many')?.statusChangeReason === MAL_REASON, 'Malayalam reason passed through unchanged');
 
