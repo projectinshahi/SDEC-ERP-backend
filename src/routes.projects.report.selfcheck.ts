@@ -7,8 +7,9 @@
  * (members see only their projects, Admin/SuperAdmin see all), admin exclusion by
  * ROLE (incl. multi-role "Developer, Admin"), query params never narrow the set,
  * one DB query per request (no N+1), nulls not fabricated, project.view required,
- * completed projects (incl. synonyms like 'done') excluded while archived
- * non-completed ones stay, reasons looked up only for included projects, and the
+ * Completed / Planning / Cancelled projects (incl. synonyms like 'done', 'planned',
+ * 'canceled', and archived ones) excluded while every other status stays (archived
+ * too), reasons looked up only for included projects, and the
  * removed columns (description / category / startDate / updatedAt) never sent.
  */
 process.env.AUTH_TOKEN_SECRET ||= 'projects-report-selfcheck-secret-0123456789abcdef';
@@ -42,10 +43,16 @@ const PROJECTS: Record<string, P> = {
   one: { name: 'Solo', status: 'active', is_archived: false, description: 'd1', category: 'ERP', startDate: '2026-01-05', endDate: '2026-03-31', members: [1, 2] },
   two: { name: 'Pair', status: 'on-hold', is_archived: false, description: null, category: null, startDate: '2026-02-01', endDate: null, members: [1, 2, 3] },
   many: { name: 'Crew', status: 'delayed', is_archived: false, description: 'd3', category: 'CRM', startDate: null, endDate: null, members: [1, 5, 7, 2, 3, 4, 6] },
-  adminOnly: { name: 'Empty', status: 'planning', is_archived: false, description: '', category: null, startDate: '2026-04-01', endDate: '2026-05-01', members: [1, 5] },
+  adminOnly: { name: 'Empty', status: 'uat', is_archived: false, description: '', category: null, startDate: '2026-04-01', endDate: '2026-05-01', members: [1, 5] },
   old: { name: 'Old', status: 'completed', is_archived: true, description: 'gone', category: null, startDate: null, endDate: null, members: [3] },
   shipped: { name: 'Shipped', status: 'done', is_archived: false, description: 'd6', category: 'ERP', startDate: null, endDate: '2026-02-01', members: [2, 9] },
   shelved: { name: 'Shelved', status: 'on-hold', is_archived: true, description: 'd7', category: null, startDate: null, endDate: null, members: [3] },
+  risky: { name: 'Risky', status: 'at-risk', is_archived: false, description: null, category: null, startDate: null, endDate: null, members: [1] },
+  // Excluded from the report like Completed: Planning and Cancelled, any spelling, archived or not.
+  plan: { name: 'Plan', status: 'planning', is_archived: false, description: null, category: null, startDate: null, endDate: null, members: [2] },
+  planned: { name: 'Planned', status: 'Planned', is_archived: false, description: null, category: null, startDate: null, endDate: null, members: [1] },
+  dropped: { name: 'Dropped', status: 'canceled', is_archived: false, description: null, category: null, startDate: null, endDate: null, members: [2] },
+  scrapped: { name: 'Scrapped', status: 'cancelled', is_archived: true, description: null, category: null, startDate: null, endDate: null, members: [3] },
 };
 const UPDATED = new Date('2026-07-08T10:00:00.000Z');
 
@@ -94,6 +101,8 @@ const LOGS = [
   { project_id: 'adminOnly', created_at: new Date('2026-06-05'), id: 8, metadata: { reason: 'admin-only secret' } },
   { project_id: 'shipped', created_at: new Date('2026-06-06'), id: 9, metadata: { reason: 'done secret' } },
   { project_id: 'shelved', created_at: new Date('2026-06-07'), id: 10, metadata: { reason: '  Superseded by v2  ' } },
+  { project_id: 'plan', created_at: new Date('2026-06-08'), id: 11, metadata: { reason: 'planning secret' } },
+  { project_id: 'dropped', created_at: new Date('2026-06-08'), id: 12, metadata: { reason: 'cancelled secret' } },
 ];
 let logCalls = 0;
 let lastLogWhere: any = null;
@@ -130,16 +139,18 @@ try {
   // Scope — a developer gets exactly the projects they are a member of.
   findManyCalls = 0;
   const dev = await get(2);
-  ok(dev.status === 200 && ids(dev) === 'many,one,two', 'developer → only own projects (not adminOnly / old; own "done" project excluded)');
+  ok(dev.status === 200 && ids(dev) === 'many,one,two', 'developer → only own projects (not adminOnly / old; own "done", "planning", "canceled" projects excluded)');
   ok(lastWhere?.project_members?.some?.user_id === 2, 'membership scope applied in the query');
   ok(findManyCalls === 1, 'one DB query for the whole report (no N+1)');
-  ok(ids(await get(3)) === 'many,shelved,two', 'archived non-completed project included; archived completed one excluded');
+  ok(ids(await get(3)) === 'many,shelved,two', 'archived on-hold project included; archived completed and archived cancelled ones excluded');
 
-  // Admin / SuperAdmin → every project except completed ones.
+  // Admin / SuperAdmin → every project except Completed, Planning and Cancelled ones.
   const admin = await get(1);
-  ok(admin.status === 200 && ids(admin) === 'adminOnly,many,one,shelved,two' && lastWhere === undefined,
-    'Admin → all projects except completed ("completed" + synonym "done")');
-  ok(ids(await get(5)) === 'adminOnly,many,one,shelved,two', 'SuperAdmin → all projects except completed');
+  ok(admin.status === 200 && ids(admin) === 'adminOnly,many,one,risky,shelved,two' && lastWhere === undefined,
+    'Admin → all projects except Completed ("completed", "done"), Planning ("planning", "Planned") and Cancelled ("canceled", "cancelled")');
+  ok(ids(await get(5)) === 'adminOnly,many,one,risky,shelved,two', 'SuperAdmin → same set');
+  ok([...new Set(admin.json.projects.map((p: any) => p.status))].sort().join(',') === 'active,at-risk,delayed,on-hold,uat',
+    'every other status is still included: Active, Delayed, On Hold, UAT, At Risk');
 
   // Page filters never narrow the report.
   ok(ids(await get(2, '/report?search=Solo&status=active&category=ERP&page=2&limit=1')) === 'many,one,two',
@@ -176,10 +187,10 @@ try {
     'reasons looked up in ONE query, only for the visible INCLUDED projects (own "done" project skipped)');
   ok(!JSON.stringify(devReport.json).includes('admin-only secret'), 'no reason from a project the caller cannot see');
   await get(1);
-  ok(JSON.stringify([...lastLogWhere.project_id.in].sort()) === '["adminOnly","many","one","shelved","two"]',
-    'admin: completed projects never queried for reasons');
-  ok(!JSON.stringify(admin.json).includes('completed secret') && !JSON.stringify(admin.json).includes('done secret'),
-    'no reason from a completed project leaks');
+  ok(JSON.stringify([...lastLogWhere.project_id.in].sort()) === '["adminOnly","many","one","risky","shelved","two"]',
+    'admin: excluded projects never queried for reasons');
+  ok(['completed secret', 'done secret', 'planning secret', 'cancelled secret'].every((x) => !JSON.stringify(admin.json).includes(x)),
+    'no reason from a completed / planning / cancelled project leaks');
   logCalls = 0;
   const finisher = await get(9);
   ok(finisher.status === 200 && finisher.json?.projects?.length === 0 && logCalls === 0,
