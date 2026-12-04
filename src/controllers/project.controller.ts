@@ -288,6 +288,26 @@ export const getProjectById = async (req: Request, res: Response) => {
   }
 };
 
+/**
+ * The fields a manual status change writes — shared by updateProject (Edit modal)
+ * and updateProjectStatus (drag-and-drop / status dropdown) so both behave the same.
+ * Status is the single source of truth for the archived flag (is_archived = status
+ * === 'archived'); the pre-archive status is kept so a later restore returns it,
+ * and cleared whenever the project leaves the archived state.
+ */
+function statusChangeData(
+  existing: { status: string | null; is_archived: boolean | null },
+  nextStatus: string,
+): { prevStatus: string; data: { status: string; is_archived: boolean; status_before_archive?: string | null } } {
+  const prevStatus = normalizeProjectStatus(existing.status);
+  const wasArchived = !!existing.is_archived || prevStatus === 'archived';
+  const nowArchived = nextStatus === 'archived';
+  const data: { status: string; is_archived: boolean; status_before_archive?: string | null } = { status: nextStatus, is_archived: nowArchived };
+  if (nowArchived && !wasArchived) data.status_before_archive = prevStatus;
+  else if (!nowArchived) data.status_before_archive = null;
+  return { prevStatus, data };
+}
+
 export const updateProject = async (req: Request, res: Response) => {
   try {
     const id = req.params.id as string;
@@ -312,29 +332,19 @@ export const updateProject = async (req: Request, res: Response) => {
 
     // Status is manually managed (Edit Project modal) and is the single source
     // of truth for the archived flag: is_archived = (status === 'archived').
-    const prevStatus = normalizeProjectStatus(existingProject.status);
     const nextStatus = normalizeProjectStatus(status ?? existingProject.status);
-    const wasArchived = !!existingProject.is_archived || prevStatus === 'archived';
-    const nowArchived = nextStatus === 'archived';
+    const { prevStatus, data: statusData } = statusChangeData(existingProject, nextStatus);
 
     const updateData: any = {
       name,
       description: description || '',
-      status: nextStatus,
-      is_archived: nowArchived,
+      ...statusData,
       startDate,
       endDate: endDate || null,
       owner_id: owner_id !== undefined ? (owner_id ? Number(owner_id) : null) : existingProject.owner_id,
       // Preserve the existing category when the client omits it.
       category: categoryToStore !== undefined ? categoryToStore : existingProject.category,
     };
-    // Preserve the pre-archive status so a later restore returns it; clear it
-    // whenever the project leaves the archived state.
-    if (nowArchived && !wasArchived) {
-      updateData.status_before_archive = prevStatus;
-    } else if (!nowArchived) {
-      updateData.status_before_archive = null;
-    }
 
     let projectMembersCreate: any[] | null = null;
     if (Array.isArray(memberDetails)) {
@@ -384,6 +394,55 @@ export const updateProject = async (req: Request, res: Response) => {
   } catch (error) {
     console.error('Error updating project:', error);
     res.status(500).json({ success: false, message: 'Server error updating project' });
+  }
+};
+
+/**
+ * PATCH /projects/:id/status — change ONLY a project's saved status (drag-and-drop
+ * between status tabs, or the status dropdown). Same guards as PUT /projects/:id
+ * (project.edit + project role admin/editor; global admins bypass) and the same
+ * status/archive rules (statusChangeData), but no other field is read or written.
+ * Unknown statuses are rejected — unlike the Edit form, nothing falls back to Active.
+ */
+export const updateProjectStatus = async (req: Request, res: Response) => {
+  try {
+    const id = req.params.id as string;
+    const raw = (req.body as any)?.status;
+    if (typeof raw !== 'string' || !isKnownProjectStatus(raw)) {
+      return res.status(400).json({ success: false, message: 'A valid project status is required' });
+    }
+    const nextStatus = normalizeProjectStatus(raw);
+
+    const existing = await prisma.projects.findUnique({ where: { id } });
+    if (!existing) return res.status(404).json({ success: false, message: 'Project not found' });
+
+    const fromStatus = projectStatusBucket(existing);
+    if (fromStatus === nextStatus) {
+      // Already there (e.g. a repeated drop): nothing to write or audit.
+      const { status, is_archived, updatedAt } = existing;
+      return res.status(200).json({ success: true, unchanged: true, data: { id, status, is_archived, updatedAt } });
+    }
+
+    const updated = await prisma.projects.update({
+      where: { id },
+      data: statusChangeData(existing, nextStatus).data,
+      select: { id: true, status: true, is_archived: true, updatedAt: true },
+    });
+
+    const userId = (req as any).userId;
+    if (userId) {
+      await activityService.logActivity({
+        actorUserId: userId,
+        projectId: id,
+        type: 'project_status_changed',
+        description: `changed project status: ${projectStatusLabel(fromStatus)} → ${projectStatusLabel(nextStatus)}`,
+      });
+    }
+
+    res.status(200).json({ success: true, message: 'Project status updated', data: updated });
+  } catch (error) {
+    console.error('Error updating project status:', error);
+    res.status(500).json({ success: false, message: 'Server error updating project status' });
   }
 };
 
