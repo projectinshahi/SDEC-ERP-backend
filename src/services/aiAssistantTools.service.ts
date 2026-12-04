@@ -823,7 +823,7 @@ async function projectSummary(ctx: SalesAuthContext, a: Args): Promise<ToolOutco
   const includeArchived = a.include_archived === true;
   const statusIn = shortText(a.status);
   if (statusIn && !isKnownProjectStatus(statusIn)) {
-    return fail('invalid_arguments', 'Unknown project status. Use one of: active, on-track, delayed, on-hold, completed, archived, planning, at-risk, cancelled.');
+    return fail('invalid_arguments', 'Unknown project status. Use one of: active, delayed, on-hold, uat, completed, planning, at-risk, cancelled.');
   }
   const statusFilter = statusIn ? normalizeProjectStatus(statusIn) : undefined;
   const allProjects = isGlobalAdmin(ctx.roleName); // getProjects checks the first role only
@@ -840,8 +840,9 @@ async function projectSummary(ctx: SalesAuthContext, a: Args): Promise<ToolOutco
     where, select: { id: true, name: true, status: true, is_archived: true, category: true, createdAt: true },
     orderBy: { name: 'asc' }, take: 2000,
   });
-  const norm = projects.map((p) => ({ ...p, s: p.is_archived ? 'archived' : normalizeProjectStatus(p.status) }));
-  const visible = norm.filter((p) => includeArchived || p.s !== 'archived');
+  // Archiving is a flag, not a status: archived projects keep their real status.
+  const norm = projects.map((p) => ({ ...p, s: normalizeProjectStatus(p.status) }));
+  const visible = norm.filter((p) => includeArchived || !p.is_archived);
 
   const dist = new Map<string, number>();
   for (const p of visible) dist.set(p.s, (dist.get(p.s) || 0) + 1);
@@ -854,7 +855,7 @@ async function projectSummary(ctx: SalesAuthContext, a: Args): Promise<ToolOutco
     archived_included: includeArchived,
     total_projects: visible.length,
     by_status: statusRows,
-    status_values: 'active, on-track, delayed, on-hold, completed, archived, planning, at-risk, cancelled (as recorded on each project)',
+    status_values: 'active, delayed, on-hold, uat, completed, planning, at-risk, cancelled (as recorded on each project; archived is a separate flag)',
     filter: { status: statusFilter ?? 'any', name: nameIn ?? 'any' },
     matching_projects: selected.length,
     data_type: DATA_TYPE.snapshot,

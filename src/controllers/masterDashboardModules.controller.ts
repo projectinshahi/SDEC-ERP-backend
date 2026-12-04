@@ -2,7 +2,7 @@ import { Request, Response } from 'express';
 import prisma from '../config/db.js';
 import { isGlobalAdmin } from '../utils/roles.js';
 import { targetService } from '../services/target.service.js';
-import { countProjectStatuses } from './project.controller.js';
+import { countProjectStatuses, statusReasonOf } from './project.controller.js';
 
 /**
  * Master Dashboard — per-module organization-wide endpoints.
@@ -165,10 +165,10 @@ export const getMasterProjects = async (req: Request, res: Response) => {
       if (!prev || b.endDate.getTime() > prev.getTime()) sprintEndByProject.set(b.projectId, b.endDate);
     }
 
-    // 10 live status counts from each project's SAVED status (archived wins) — the
-    // same rule as the Development Projects tabs and the Projects Overview PDF, so
-    // all three agree. Never derived from dates. The nine buckets are mutually
-    // exclusive and sum to `total`.
+    // Live status counts from each project's SAVED status — the same rule as the
+    // Development Projects tabs and the Projects Overview PDF, so all three agree.
+    // Never derived from dates. The eight status buckets are mutually exclusive and
+    // sum to `total`; `archived` counts the archive flag (not a status).
     const stats = countProjectStatuses(statusOwnerRows);
 
     const userName = new Map(userRows.map((u) => [u.id, u.name]));
@@ -343,6 +343,8 @@ export const getMasterProjects = async (req: Request, res: Response) => {
           description: a.description,
           created_at: a.created_at,
           project: a.project?.name || null,
+          // Optional reason recorded with a status change (null when none was given).
+          reason: a.type === 'project_status_changed' ? statusReasonOf(a.metadata) : null,
         })),
       },
     });
