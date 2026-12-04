@@ -5,6 +5,7 @@ import { activityService } from '../services/activity.service.js';
 import { getUsersForModule } from '../utils/userScope.js';
 import { NOT_EXTERNAL_USER_SQL, isExternalUser } from '../utils/roles.js';
 import { normalizePhone } from '../utils/phone.js';
+import { parseProjectDesignation } from '../utils/projectDesignation.js';
 
 /** SHA-256 hash — same algorithm used in auth.controller.ts */
 function hashPassword(plain: string): string {
@@ -31,7 +32,7 @@ export const getUsers = async (_req: Request, res: Response) => {
     // Gated by `user.read` (full directory). Assignee/member pickers must use
     // getUsersPicklist below, which stays open to any authenticated caller.
     const users = await prisma.$queryRawUnsafe<any[]>(
-      'SELECT id, name, email, phone, role, status, "createdAt" FROM users ORDER BY "createdAt" DESC NULLS LAST, id DESC;'
+      'SELECT id, name, email, phone, role, status, project_designation, "createdAt" FROM users ORDER BY "createdAt" DESC NULLS LAST, id DESC;'
     );
     // 'company' = added here in User Management (logs in directly with the emailed
     // temp password); 'external' = self-signed-up from the app (/auth/register).
@@ -90,7 +91,7 @@ export const getUsersPicklist = async (req: Request, res: Response) => {
  */
 export const createUser = async (req: Request, res: Response) => {
   try {
-    const { name, email, password, role, roles, status, phone } = req.body as any;
+    const { name, email, password, role, roles, status, phone, project_designation } = req.body as any;
 
     // ✓ Trim and normalize inputs
     const trimmedName = name ? String(name).trim() : '';
@@ -99,6 +100,8 @@ export const createUser = async (req: Request, res: Response) => {
 
     const phoneCheck = parsePhone(phone);
     if ('error' in phoneCheck) return res.status(400).json({ success: false, message: phoneCheck.error });
+    const designation = parseProjectDesignation(project_designation);
+    if ('error' in designation) return res.status(400).json({ success: false, message: designation.error });
 
     if (!trimmedName || !trimmedEmail) {
       console.warn('[Users] Missing required fields: name or email');
@@ -193,7 +196,7 @@ export const createUser = async (req: Request, res: Response) => {
     const actorId = (req as any).userId;
 
     await prisma.$executeRawUnsafe(
-      'INSERT INTO users (name, email, password, role, status, must_change_password, created_by, phone) VALUES ($1, $2, $3, $4, $5, $6, $7, $8);',
+      'INSERT INTO users (name, email, password, role, status, must_change_password, created_by, phone, project_designation) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9);',
       trimmedName,
       trimmedEmail,
       hashedPassword,
@@ -201,7 +204,8 @@ export const createUser = async (req: Request, res: Response) => {
       statusStr,
       true,
       actorId || null,
-      phoneCheck.phone
+      phoneCheck.phone,
+      designation.value ?? null
     );
 
     console.log(`[Users] User created successfully: ${trimmedEmail}`);
@@ -260,7 +264,7 @@ export const createUser = async (req: Request, res: Response) => {
 export const updateUser = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    const { name, email, password, role, roles, status, phone } = req.body as any;
+    const { name, email, password, role, roles, status, phone, project_designation } = req.body as any;
 
     // ✓ Trim and normalize inputs
     const trimmedName = name ? String(name).trim() : '';
@@ -271,6 +275,9 @@ export const updateUser = async (req: Request, res: Response) => {
       console.warn(`[Users] Missing required fields for user ID ${id}`);
       return res.status(400).json({ success: false, message: 'Name and email are required' });
     }
+    // `project_designation` omitted → unchanged; '' / null → cleared; else one of PROJECT_DESIGNATIONS.
+    const designation = parseProjectDesignation(project_designation);
+    if ('error' in designation) return res.status(400).json({ success: false, message: designation.error });
 
     // `phone` omitted → unchanged; '' / null → cleared; otherwise normalized.
     if (phone !== undefined) {
@@ -316,6 +323,9 @@ export const updateUser = async (req: Request, res: Response) => {
         trimmedName, trimmedEmail, roleStr, statusStr, Number(id)
       );
       console.log(`[Users] User ${id} updated (password unchanged)`);
+    }
+    if (designation.value !== undefined) {
+      await prisma.$executeRawUnsafe('UPDATE users SET project_designation = $1 WHERE id = $2;', designation.value, Number(id));
     }
 
     res.status(200).json({ success: true, message: 'User updated successfully' });

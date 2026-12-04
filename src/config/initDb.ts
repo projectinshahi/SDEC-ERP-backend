@@ -50,6 +50,11 @@ export const initDb = async () => {
     await prisma.$executeRawUnsafe(`
       ALTER TABLE users ADD COLUMN IF NOT EXISTS "resetPasswordExpires" TIMESTAMP;
     `);
+    // Project designation (Developer, Project Manager, …): shown on project
+    // assignments and reports; independent of the permission role. Additive, nullable.
+    await prisma.$executeRawUnsafe(`
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS project_designation VARCHAR(50);
+    `);
     console.log('✅ "users" table is verified (with all required columns including phone).');
 
     // ✅ SEED ADMIN USER if no users exist

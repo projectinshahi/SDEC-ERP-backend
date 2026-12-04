@@ -243,6 +243,9 @@ model users {
   phone                    String?                    @unique @db.VarChar(50)
   // Data-model only in Phase 2.1 — no OTP/SMS flow exists yet, nothing sets it true.
   phone_verified           Boolean                    @default(false)
+  // How the user is shown on project assignments / the Projects report (e.g. Developer);
+  // separate from `role`, which only controls permissions. NULL = not set.
+  project_designation      String?                    @db.VarChar(50)
   assignedActionItems      ActionItem[]               @relation("assignee")
   blockersHelpNeeded       Blocker[]                  @relation("BlockerHelpNeededFrom")
   blockersLoggedBy         Blocker[]                  @relation("BlockerLoggedBy")

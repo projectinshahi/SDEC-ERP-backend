@@ -3,7 +3,8 @@ import { Prisma } from '@prisma/client';
 import prisma from '../config/db.js';
 import { activityService } from '../services/activity.service.js';
 import { calculateSprintStatus, calculateWorkingDays, calculateTeamCapacity } from './kanban.controller.js';
-import { isGlobalAdmin, isDeveloperRole, hasGlobalAdminRole } from '../utils/roles.js';
+import { isGlobalAdmin, isDeveloperRole } from '../utils/roles.js';
+import { isErpAdminAccount } from '../utils/projectDesignation.js';
 import {
   normalizeProjectStatus, projectStatusError, projectStatusLabel, statusKey, statusReasonOf,
 } from '../utils/projectStatus.js';
@@ -555,9 +556,12 @@ export const getProjectMembers = async (req: Request, res: Response) => {
  * too), in JS rather than a DB filter because stored spellings vary. Archived
  * projects with any other status stay in.
  *
- * Assignees = each project's members MINUS anyone holding a global-admin role
- * (Admin/SuperAdmin sit on projects for administrative access, not as developers).
- * Identified by role, never by name/email. Read-only: nothing is written.
+ * Assignees = each project's members except the ERP's own system account
+ * (isErpAdminAccount, by its seeded login email), shown as "Name (Designation)"
+ * from users.project_designation, or just the name when none is set. Nobody else
+ * is hidden: a member holding an Admin or other privileged system role is listed
+ * like everyone else (the system role only controls permissions).
+ * Read-only: nothing is written.
  */
 const REPORT_EXCLUDED_STATUSES = new Set(['completed', 'planning', 'cancelled']);
 
@@ -567,7 +571,7 @@ export const getProjectsReport = async (req: Request, res: Response) => {
       where: visibleProjectsWhere(req),
       select: {
         id: true, name: true, status: true, is_archived: true, endDate: true,
-        project_members: { select: { user: { select: { name: true, role: true } } } },
+        project_members: { select: { user: { select: { name: true, email: true, project_designation: true } } } },
       },
       orderBy: { createdAt: 'desc' },
     })).filter((p) => !REPORT_EXCLUDED_STATUSES.has(normalizeProjectStatus(p.status)));
@@ -594,9 +598,9 @@ export const getProjectsReport = async (req: Request, res: Response) => {
         statusChangeReason: latestReason.get(p.id) ?? null,
         assignees: p.project_members
           .map((pm) => pm.user)
-          .filter((u) => u && !hasGlobalAdminRole(u.role))
-          .map((u) => u.name)
-          .sort((a, b) => a.localeCompare(b)),
+          .filter((u) => u && !isErpAdminAccount(u.email))
+          .sort((a, b) => a.name.localeCompare(b.name))
+          .map((u) => (u.project_designation ? `${u.name} (${u.project_designation})` : u.name)),
       })),
     });
   } catch (error) {

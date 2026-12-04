@@ -97,7 +97,8 @@ const call = async (method: string, path: string, body?: any, userId = 2) => {
 const reportRow = async (id: string) => (await call('GET', '/report')).json?.projects?.find((p: any) => p.id === id);
 // Same shape the Create Project modal posts (ProjectFormData).
 const form = (over: Record<string, any> = {}) => ({
-  name: 'Smrithi App', description: 'd', status: 'planning', startDate: '2026-01-05', endDate: '2026-03-31', category: '',
+  // 'active': Planning projects are left out of the report, which this check reads.
+  name: 'Smrithi App', description: 'd', status: 'active', startDate: '2026-01-05', endDate: '2026-03-31', category: '',
   memberDetails: [{ userId: 3, role: 'editor', capacityPoints: 5 }, { userId: 4, role: 'viewer', capacityPoints: 0 }],
   ...over,
 });
@@ -115,7 +116,7 @@ try {
 
   // Unrelated create behaviour unchanged.
   const r = rows.get(id);
-  ok(r.status === 'planning' && r.startDate === '2026-01-05' && r.name === 'Smrithi App', 'status / start / name stored as before');
+  ok(r.status === 'active' && r.startDate === '2026-01-05' && r.name === 'Smrithi App', 'status / start / name stored as before');
   ok(r.members.find((m: any) => m.user_id === 2)?.role === 'admin', 'creator still added as project admin');
   ok(r.members.find((m: any) => m.user_id === 3)?.capacity_points === 5, 'member details stored as before');
 
@@ -138,7 +139,7 @@ try {
   ok(e.status === 201 && rows.get(e.json?.data?.id)?.endDate === '2999-12-31', 'no Start Date + future End Date → stored');
 
   // 4 — Edit (existing flow) still saves, changes and clears the End Date.
-  const editBody = (endDate: string) => ({ name: 'Smrithi App', description: 'd', status: 'planning', startDate: '2026-01-05', endDate });
+  const editBody = (endDate: string) => ({ name: 'Smrithi App', description: 'd', status: 'active', startDate: '2026-01-05', endDate });
   const f = await call('PUT', `/${id}`, editBody('2026-06-30'));
   ok(f.status === 200 && rows.get(id).endDate === '2026-06-30', 'edit changes End Date');
   ok((await reportRow(id))?.endDate === '2026-06-30', 'report follows the edited End Date');

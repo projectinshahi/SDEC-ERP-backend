@@ -4,8 +4,9 @@
  *
  * Drives the REAL /projects router (authenticate → checkPermission → controller)
  * over HTTP with a stubbed DB. Covers: visibility scope identical to GET /projects
- * (members see only their projects, Admin/SuperAdmin see all), admin exclusion by
- * ROLE (incl. multi-role "Developer, Admin"), query params never narrow the set,
+ * (members see only their projects, Admin/SuperAdmin see all), only the ERP system
+ * account hidden from assignees (by its seeded email, never by role or name),
+ * "Name (Designation)" from project_designation, query params never narrow the set,
  * one DB query per request (no N+1), nulls not fabricated, project.view required,
  * Completed / Planning / Cancelled projects (incl. synonyms like 'done', 'planned',
  * 'canceled', and archived ones) excluded while every other status stays (archived
@@ -20,30 +21,32 @@ import { createServer } from 'http';
 import type { AddressInfo } from 'net';
 
 let failed = 0;
-const ok = (cond: boolean, label: string) => {
+const ok = (cond: boolean, label: string, extra?: unknown) => {
   if (cond) console.log(`✓ ${label}`);
-  else { console.error(`✗ ${label}`); failed++; }
+  else { console.error(`✗ ${label}${extra !== undefined ? ` :: ${JSON.stringify(extra).slice(0, 300)}` : ''}`); failed++; }
 };
 
 // Global roles. Names deliberately don't say "admin" for the admins and do for
 // a developer — exclusion must come from the role, never the name.
-const USERS: Record<number, { name: string; role: string }> = {
-  1: { name: 'Root', role: 'Admin' },
-  2: { name: 'Manu', role: 'Developer' },
+const USERS: Record<number, { name: string; role: string; email?: string; designation?: string }> = {
+  1: { name: 'admin', role: 'admin, Admin', email: 'admin@gmail.com' }, // the seeded ERP system account (dev's display name)
+  2: { name: 'Manu', role: 'Developer', designation: 'Developer' },
   3: { name: 'Shareef', role: 'Senior Developer' },
   4: { name: 'ഡാനിഷ്', role: 'Developer' },
   5: { name: 'Boss', role: 'SuperAdmin' },
   6: { name: 'Admin Fan', role: 'Developer' },
-  7: { name: 'Dual Hat', role: 'Developer, Admin' },
+  7: { name: 'Dual Hat', role: 'Developer, Admin', designation: 'Project Manager' },
   8: { name: 'Guest', role: 'Guest' },
   9: { name: 'Finisher', role: 'Developer' },
+  10: { name: 'ERP Admin', role: 'Developer', email: 'erp.admin@gmail.com' }, // same display name, NOT the system account
+  11: { name: 'Minhaj', role: 'Admin, admin, Developer', designation: 'Developer' }, // admin role, Developer designation
 };
 type P = { name: string; status: string; is_archived: boolean; description: string | null; category: string | null; startDate: string | null; endDate: string | null; members: number[] };
 const PROJECTS: Record<string, P> = {
-  one: { name: 'Solo', status: 'active', is_archived: false, description: 'd1', category: 'ERP', startDate: '2026-01-05', endDate: '2026-03-31', members: [1, 2] },
+  one: { name: 'Solo', status: 'active', is_archived: false, description: 'd1', category: 'ERP', startDate: '2026-01-05', endDate: '2026-03-31', members: [1, 2, 10, 11] },
   two: { name: 'Pair', status: 'on-hold', is_archived: false, description: null, category: null, startDate: '2026-02-01', endDate: null, members: [1, 2, 3] },
   many: { name: 'Crew', status: 'delayed', is_archived: false, description: 'd3', category: 'CRM', startDate: null, endDate: null, members: [1, 5, 7, 2, 3, 4, 6] },
-  adminOnly: { name: 'Empty', status: 'uat', is_archived: false, description: '', category: null, startDate: '2026-04-01', endDate: '2026-05-01', members: [1, 5] },
+  adminOnly: { name: 'Empty', status: 'uat', is_archived: false, description: '', category: null, startDate: '2026-04-01', endDate: '2026-05-01', members: [1] },
   old: { name: 'Old', status: 'completed', is_archived: true, description: 'gone', category: null, startDate: null, endDate: null, members: [3] },
   shipped: { name: 'Shipped', status: 'done', is_archived: false, description: 'd6', category: 'ERP', startDate: null, endDate: '2026-02-01', members: [2, 9] },
   shelved: { name: 'Shelved', status: 'on-hold', is_archived: true, description: 'd7', category: null, startDate: null, endDate: null, members: [3] },
@@ -81,7 +84,9 @@ Object.defineProperty(prisma, 'projects', {
         .filter(([, p]) => where === undefined || p.members.includes(uid))
         .map(([id, { members, ...p }]) => ({
           id, ...p, updatedAt: UPDATED,
-          project_members: members.map((m) => ({ user: { name: USERS[m].name, role: USERS[m].role } })),
+          project_members: members.map((m) => ({
+            user: { name: USERS[m].name, role: USERS[m].role, email: USERS[m].email ?? `user${m}@gmail.com`, project_designation: USERS[m].designation ?? null },
+          })),
         }));
     },
     findUnique: async () => { throw new Error('per-project lookup — would be N+1'); },
@@ -156,11 +161,18 @@ try {
   ok(ids(await get(2, '/report?search=Solo&status=active&category=ERP&page=2&limit=1')) === 'many,one,two',
     'search / status / category / pagination params ignored → full set');
 
-  // Assignees — admin exclusion by ROLE; Unicode names kept; sorted.
-  ok(row(admin, 'many')?.assignees?.join(',') === ['Admin Fan', 'Manu', 'Shareef', 'ഡാനിഷ്'].sort((a, b) => a.localeCompare(b)).join(','),
-    'Admin / SuperAdmin / "Developer, Admin" excluded by ROLE; "Admin Fan" + Malayalam name kept');
-  ok(Array.isArray(row(admin, 'adminOnly')?.assignees) && row(admin, 'adminOnly').assignees.length === 0, 'admin-only project → no assignees');
-  ok(row(admin, 'two')?.assignees?.join(',') === 'Manu,Shareef', 'two developers');
+  // Assignees — only the ERP system account hidden; "Name (Designation)"; sorted by name.
+  const fmt = (id: number) => (USERS[id].designation ? `${USERS[id].name} (${USERS[id].designation})` : USERS[id].name);
+  const sortedBy = (ids: number[]) => ids.sort((a, b) => USERS[a].name.localeCompare(USERS[b].name)).map(fmt).join('|');
+  ok(row(admin, 'many')?.assignees?.join('|') === sortedBy([5, 7, 2, 3, 4, 6]),
+    'only the ERP system account is hidden: SuperAdmin, "Developer, Admin" and Admin-named users listed; Malayalam name kept', row(admin, 'many')?.assignees);
+  ok(row(admin, 'many').assignees.includes('Dual Hat (Project Manager)') && row(admin, 'many').assignees.includes('Boss'),
+    'Admin-role member shows their designation; a member without one shows the name only');
+  ok(row(admin, 'one')?.assignees?.join('|') === 'ERP Admin|Manu (Developer)|Minhaj (Developer)',
+    'admin-role "Minhaj" listed as Developer; a user merely NAMED "ERP Admin" (different email) is not hidden; the real system account (named "admin") is', row(admin, 'one')?.assignees);
+  ok(Array.isArray(row(admin, 'adminOnly')?.assignees) && row(admin, 'adminOnly').assignees.length === 0, 'project whose only member is the ERP system account → no assignees');
+  ok(row(admin, 'two')?.assignees?.join('|') === 'Manu (Developer)|Shareef', 'designation shown where set; plain name where not');
+  ok(!JSON.stringify(admin.json).includes('@gmail.com'), 'no member emails in the payload');
 
   // Fields come from the record; missing values stay null (the PDF prints "Not set").
   const one = row(admin, 'one');
@@ -168,7 +180,7 @@ try {
     'name / status / due date / is_archived from the record');
   ok(row(admin, 'two')?.endDate === null, 'missing due date → null');
   ok(row(admin, 'shelved')?.is_archived === true && row(admin, 'shelved')?.status === 'on-hold', 'is_archived passed through; archived project keeps its real status');
-  ok(one && !('project_members' in one) && !JSON.stringify(admin.json).includes('"role"'), 'no member roles / raw rows leaked');
+  ok(one && !('project_members' in one) && !JSON.stringify(admin.json).includes('"role"') && !JSON.stringify(admin.json).includes('project_designation'), 'no member roles / raw rows leaked');
 
   // Removed columns: never selected, never sent (the stub returns them anyway).
   const KEYS = 'assignees,endDate,id,is_archived,name,status,statusChangeReason';
