@@ -15,15 +15,6 @@ export function isGlobalAdmin(role?: string | null): boolean {
 }
 
 /**
- * True when ANY of a user's roles is a global-admin role. `users.role` stores a
- * comma-separated list ("Developer, Admin"), so a user holding Admin alongside
- * another role still counts — the same rule checkProjectRole uses for its bypass.
- */
-export function hasGlobalAdminRole(roles?: string | null): boolean {
-  return String(roles ?? '').split(',').some((r) => isGlobalAdmin(r));
-}
-
-/**
  * Developer-role detection for the Developer Performance module.
  *
  * `users.role` stores the role NAME (e.g. 'Developer', 'Senior Developer',
