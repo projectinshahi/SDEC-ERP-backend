@@ -109,8 +109,8 @@ try {
   ok(a.status === 201 && rows.get(id)?.endDate === '2026-03-31', 'create with End Date → endDate persisted');
   ok(a.json?.data?.endDate === '2026-03-31', 'create response carries endDate');
   const rep = await reportRow(id);
-  ok(rep?.endDate === '2026-03-31' && rep?.startDate === '2026-01-05',
-    'new project report → Due Date = stored End Date, Start Date intact');
+  ok(rep?.endDate === '2026-03-31' && rep && !('startDate' in rep),
+    'new project report → Due Date = stored End Date (Start Date no longer in the report)');
   ok(rep?.assignees?.join(',') === 'Danish,Manu,Shareef', 'report assignees = non-admin members');
 
   // Unrelated create behaviour unchanged.

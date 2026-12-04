@@ -23,6 +23,7 @@ import {
   deleteAttendance,
   getApprovedLeavesForDate,
   getMyAttendance,
+  getEmployeeMonthlyAttendance,
 } from '../controllers/hr/attendance.controller.js';
 
 // Attendance Analytics (Phase 1)
@@ -231,6 +232,14 @@ router.get(
 // for a user with no employee profile. `router.use(authenticate)` above still applies.
 // Distinct literal path, so it never collides with GET /attendance or /attendance/:id.
 router.get('/attendance/me', getMyAttendance);
+
+// HR monthly view of ONE employee (read-only). Same gate as GET /attendance above:
+// only a user who may see every employee's attendance may open another employee's month.
+router.get(
+  '/attendance/monthly',
+  checkPermission('hr.attendance.view'),
+  getEmployeeMonthlyAttendance
+);
 
 // Upsert endpoint: serves BOTH the "Record Attendance" (create) and "Edit entry"
 // UI actions (there is no separate PUT — save is an upsert). Justified dual-key so
