@@ -671,9 +671,15 @@ export const getEmployeeMonthlyAttendance = async (req: Request, res: Response):
 
     const [report, hol] = await Promise.all([
       notJoined ? null : buildMyAttendance(employeeId, start, monthEnd, today),
+      // company_holidays has DRIFTED: initDb/schema.prisma (and production) name the
+      // column `holiday_name`, an older table (the dev DB) has `name`. Selecting either
+      // by name fails (42703) on the other shape, so read whichever exists via to_jsonb
+      // (same approach as marketingAttendanceReport.service.ts).
       prisma.$queryRawUnsafe<any[]>(
-        `SELECT to_char(holiday_date, 'YYYY-MM-DD') AS d, name FROM company_holidays
-          WHERE is_optional = false AND holiday_date BETWEEN $1::date AND $2::date;`,
+        `SELECT to_char(h.holiday_date, 'YYYY-MM-DD') AS d,
+                COALESCE(to_jsonb(h)->>'holiday_name', to_jsonb(h)->>'name') AS name
+           FROM company_holidays h
+          WHERE h.is_optional = false AND h.holiday_date BETWEEN $1::date AND $2::date;`,
         start, monthEnd,
       ),
     ]);
