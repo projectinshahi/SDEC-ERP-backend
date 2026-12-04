@@ -828,15 +828,14 @@ export const initDb = async () => {
     }
     console.log('✅ Phase 3 (3A) — Pipeline revenue model + A-i historical deal migration verified.');
 
-    // ── Project archive ⇒ status integrity ────────────────────────────────────
-    // Archiving a project must force status = 'archived'. We preserve the prior
-    // status in status_before_archive so restore can put it back.
+    // ── Project archive column ─────────────────────────────────────────────────
+    // Archiving is a FLAG (is_archived), not a status (Dec 2026: "Archived" was
+    // retired as a status). An archived project keeps its real status. The old
+    // boot-time rewrite that forced status = 'archived' on every archived row is
+    // gone: it would undo the retired-status mapping on every restart.
+    // status_before_archive is kept for legacy rows and the mapping script
+    // (src/scripts/migrateRetiredProjectStatuses.ts); nothing writes it any more.
     await prisma.$executeRawUnsafe(`ALTER TABLE projects ADD COLUMN IF NOT EXISTS status_before_archive VARCHAR(50);`);
-    // Backfill any legacy rows that are archived but still carry a live status:
-    // (1) remember the live status once, then (2) flip status to 'archived'.
-    await prisma.$executeRawUnsafe(`UPDATE projects SET status_before_archive = status WHERE is_archived = TRUE AND LOWER(status) <> 'archived' AND status_before_archive IS NULL;`);
-    await prisma.$executeRawUnsafe(`UPDATE projects SET status = 'archived' WHERE is_archived = TRUE AND LOWER(status) <> 'archived';`);
-    console.log('✅ Project archive/status integrity verified.');
 
     // SE-020.1 — saved pipeline filter views (personal / team / global scope).
     await prisma.$executeRawUnsafe(`

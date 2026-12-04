@@ -1,8 +1,17 @@
 import { Request, Response } from 'express';
+import { Prisma } from '@prisma/client';
 import prisma from '../config/db.js';
 import { activityService } from '../services/activity.service.js';
 import { calculateSprintStatus, calculateWorkingDays, calculateTeamCapacity } from './kanban.controller.js';
 import { isGlobalAdmin, isDeveloperRole, hasGlobalAdminRole } from '../utils/roles.js';
+import {
+  normalizeProjectStatus, projectStatusError, projectStatusLabel, statusKey, statusReasonOf,
+} from '../utils/projectStatus.js';
+// Re-exported: other modules import the status helpers from this controller.
+export {
+  normalizeProjectStatus, countProjectStatuses, projectStatusError, isKnownProjectStatus, statusReasonOf,
+  type ProjectStatusCounts,
+} from '../utils/projectStatus.js';
 
 /**
  * Helper to fetch a project with its members and format it for the frontend
@@ -47,59 +56,43 @@ async function resolveCategoryName(raw: any): Promise<{ name: string | null } | 
   return { name: match.name };
 }
 
-// ── Project lifecycle status ────────────────────────────────────────────────
-// Canonical statuses (mirror erp-frontend/lib/projects/projectStatus.ts).
-// Stored lowercase/hyphenated; is_archived is derived from status === 'archived'.
-const PROJECT_STATUS_LABELS: Record<string, string> = {
-  active: 'Active', 'on-track': 'On Track', delayed: 'Delayed', 'on-hold': 'On Hold',
-  completed: 'Completed', archived: 'Archived', planning: 'Planning', 'at-risk': 'At Risk', cancelled: 'Cancelled',
-};
-const PROJECT_STATUS_SYNONYMS: Record<string, string> = {
-  active: 'active', 'in-progress': 'active', ongoing: 'active', inprogress: 'active',
-  'on-track': 'on-track', ontrack: 'on-track',
-  delayed: 'delayed', overdue: 'delayed',
-  'on-hold': 'on-hold', onhold: 'on-hold', hold: 'on-hold', paused: 'on-hold',
-  completed: 'completed', complete: 'completed', done: 'completed', closed: 'completed',
-  archived: 'archived', archive: 'archived',
-  planning: 'planning', planned: 'planning', new: 'planning', draft: 'planning', backlog: 'planning', todo: 'planning', 'not-started': 'planning',
-  'at-risk': 'at-risk', atrisk: 'at-risk', risk: 'at-risk',
-  cancelled: 'cancelled', canceled: 'cancelled',
-};
-export function normalizeProjectStatus(raw?: string | null): string {
-  const key = String(raw ?? '').trim().toLowerCase().replace(/[\s_]+/g, '-');
-  return PROJECT_STATUS_SYNONYMS[key] || (PROJECT_STATUS_LABELS[key] ? key : 'active');
+// ── Status-change reason (optional, stored in activity_logs.metadata) ───────
+const MAX_STATUS_REASON = 1000;
+/** Optional reason from a request body → trimmed text, null (none given), or an error. */
+function parseStatusReason(raw: unknown): { reason: string | null } | { error: string } {
+  if (raw === undefined || raw === null) return { reason: null };
+  if (typeof raw !== 'string') return { error: 'Status change reason must be text' };
+  const reason = raw.trim();
+  if (reason.length > MAX_STATUS_REASON) return { error: `Status change reason must be ${MAX_STATUS_REASON} characters or fewer` };
+  return { reason: reason || null };
 }
+/** Thrown inside a status transaction when another request changed the status first. */
+class StatusConflictError extends Error {}
+const STATUS_CONFLICT_MESSAGE = 'This project\'s status was changed by someone else. Refresh and try again.';
+
 /**
- * A project's SAVED-status bucket: archived wins, otherwise its normalised stored
- * status — never derived from dates. Mirrors the frontend's projectTabBucket
- * (erp-frontend lib/projects/projectStatus.ts), which the Development Projects tabs
- * and the Projects Overview PDF count by; the Master Dashboard cards use this.
+ * Change a project's status AND write its audit row in one transaction (both or
+ * neither). The update is conditional on the stored status the caller read, so
+ * two racing requests can't both apply and both log: the loser throws
+ * StatusConflictError. Writes only `status` (updatedAt bumps automatically).
  */
-export function projectStatusBucket(p: { status?: string | null; is_archived?: boolean | null }): string {
-  return p.is_archived ? 'archived' : normalizeProjectStatus(p.status);
+async function applyStatusChange(
+  tx: Prisma.TransactionClient,
+  c: { projectId: string; storedStatus: string; to: string; reason: string | null; actorUserId: number },
+): Promise<void> {
+  const from = normalizeProjectStatus(c.storedStatus);
+  const { count } = await tx.projects.updateMany({ where: { id: c.projectId, status: c.storedStatus }, data: { status: c.to } });
+  if (count !== 1) throw new StatusConflictError();
+  await tx.activity_logs.create({
+    data: {
+      actor_user_id: c.actorUserId,
+      project_id: c.projectId,
+      type: 'project_status_changed',
+      description: `changed project status: ${projectStatusLabel(from)} → ${projectStatusLabel(c.to)}`,
+      metadata: { fromStatus: from, toStatus: c.to, reason: c.reason },
+    },
+  });
 }
-
-export interface ProjectStatusCounts {
-  total: number; active: number; onTrack: number; atRisk: number; delayed: number;
-  onHold: number; planning: number; completed: number; archived: number; cancelled: number;
-}
-const STATUS_COUNT_KEY: Record<string, keyof ProjectStatusCounts> = {
-  active: 'active', 'on-track': 'onTrack', delayed: 'delayed', 'on-hold': 'onHold', completed: 'completed',
-  archived: 'archived', planning: 'planning', 'at-risk': 'atRisk', cancelled: 'cancelled',
-};
-/** Projects per saved-status bucket. The nine buckets are mutually exclusive and sum to `total`. */
-export function countProjectStatuses(rows: ReadonlyArray<{ status?: string | null; is_archived?: boolean | null }>): ProjectStatusCounts {
-  const c: ProjectStatusCounts = { total: rows.length, active: 0, onTrack: 0, atRisk: 0, delayed: 0, onHold: 0, planning: 0, completed: 0, archived: 0, cancelled: 0 };
-  for (const p of rows) c[STATUS_COUNT_KEY[projectStatusBucket(p)]]++;
-  return c;
-}
-
-/** True when `raw` names a real status (normalizeProjectStatus falls back to 'active' for anything else). */
-export function isKnownProjectStatus(raw: string): boolean {
-  const key = raw.trim().toLowerCase().replace(/[\s_]+/g, '-');
-  return key in PROJECT_STATUS_SYNONYMS || key in PROJECT_STATUS_LABELS;
-}
-const projectStatusLabel = (raw?: string | null): string => PROJECT_STATUS_LABELS[normalizeProjectStatus(raw)] || 'Active';
 
 // ── Backlog import date parsing ─────────────────────────────────────────────
 // Parses a backlog cell into a canonical 'YYYY-MM-DD' string (ISO, DD-MM-YYYY,
@@ -193,6 +186,12 @@ export const createProject = async (req: Request, res: Response) => {
     const catRes = await resolveCategoryName(category);
     if ('error' in catRes) return res.status(400).json({ success: false, message: catRes.error });
 
+    // Optional initial status: same vocabulary as every other status write (retired
+    // and unknown values are rejected); stored canonical. Omitted → Active.
+    const hasStatus = status !== undefined && status !== null && status !== '';
+    const statusError = hasStatus ? projectStatusError(status) : null;
+    if (statusError) return res.status(400).json({ success: false, message: statusError });
+
     let finalMembers: any[] = [];
     if (Array.isArray(memberDetails) && memberDetails.length > 0) {
       finalMembers = memberDetails;
@@ -224,7 +223,7 @@ export const createProject = async (req: Request, res: Response) => {
         id: `prj-${Date.now()}`,
         name,
         description: description || '',
-        status: status || 'active',
+        status: hasStatus ? normalizeProjectStatus(status) : 'active',
         category: catRes.name,
         startDate: start,
         endDate: endDate || null,
@@ -288,36 +287,22 @@ export const getProjectById = async (req: Request, res: Response) => {
   }
 };
 
-/**
- * The fields a manual status change writes — shared by updateProject (Edit modal)
- * and updateProjectStatus (drag-and-drop / status dropdown) so both behave the same.
- * Status is the single source of truth for the archived flag (is_archived = status
- * === 'archived'); the pre-archive status is kept so a later restore returns it,
- * and cleared whenever the project leaves the archived state.
- */
-function statusChangeData(
-  existing: { status: string | null; is_archived: boolean | null },
-  nextStatus: string,
-): { prevStatus: string; data: { status: string; is_archived: boolean; status_before_archive?: string | null } } {
-  const prevStatus = normalizeProjectStatus(existing.status);
-  const wasArchived = !!existing.is_archived || prevStatus === 'archived';
-  const nowArchived = nextStatus === 'archived';
-  const data: { status: string; is_archived: boolean; status_before_archive?: string | null } = { status: nextStatus, is_archived: nowArchived };
-  if (nowArchived && !wasArchived) data.status_before_archive = prevStatus;
-  else if (!nowArchived) data.status_before_archive = null;
-  return { prevStatus, data };
-}
-
 export const updateProject = async (req: Request, res: Response) => {
   try {
     const id = req.params.id as string;
-    const { name, description, status, startDate, endDate, members, owner_id, memberDetails, category } = req.body as any;
+    const { name, description, status, statusReason, startDate, endDate, members, owner_id, memberDetails, category } = req.body as any;
 
     if (!name) return res.status(400).json({ success: false, message: 'Project Name is required' });
     if (!startDate) return res.status(400).json({ success: false, message: 'Start Date is required' });
     if (endDate && startDate && new Date(endDate) < new Date(startDate)) {
       return res.status(400).json({ success: false, message: 'End date must be on or after start date' });
     }
+    // Status is optional here (omitted → unchanged); when sent it must be a live status.
+    const statusGiven = status !== undefined && status !== null;
+    const statusError = statusGiven ? projectStatusError(status) : null;
+    if (statusError) return res.status(400).json({ success: false, message: statusError });
+    const parsedReason = parseStatusReason(statusReason);
+    if ('error' in parsedReason) return res.status(400).json({ success: false, message: parsedReason.error });
 
     const existingProject = await prisma.projects.findUnique({ where: { id } });
     if (!existingProject) return res.status(404).json({ success: false, message: 'Project not found' });
@@ -330,15 +315,15 @@ export const updateProject = async (req: Request, res: Response) => {
       categoryToStore = catRes.name;
     }
 
-    // Status is manually managed (Edit Project modal) and is the single source
-    // of truth for the archived flag: is_archived = (status === 'archived').
-    const nextStatus = normalizeProjectStatus(status ?? existingProject.status);
-    const { prevStatus, data: statusData } = statusChangeData(existingProject, nextStatus);
+    // Status is manually managed (Edit Project modal). It changes only when the
+    // submitted status differs from the saved one; an unchanged status is never
+    // rewritten. The archive flag is independent of status and untouched here.
+    const nextStatus = statusGiven ? normalizeProjectStatus(status) : null;
+    const statusChanged = nextStatus !== null && nextStatus !== normalizeProjectStatus(existingProject.status);
 
     const updateData: any = {
       name,
       description: description || '',
-      ...statusData,
       startDate,
       endDate: endDate || null,
       owner_id: owner_id !== undefined ? (owner_id ? Number(owner_id) : null) : existingProject.owner_id,
@@ -365,33 +350,29 @@ export const updateProject = async (req: Request, res: Response) => {
       };
     }
 
-    const updatedProject = await prisma.projects.update({
-      where: { id },
-      data: updateData,
-      include: { owner: true, project_members: { include: { user: true } } }
-    });
-
     const userId = (req as any).userId;
-    if (userId) {
-      // Dedicated status-change audit record (User · Old → New · Project).
-      if (prevStatus !== nextStatus) {
-        await activityService.logActivity({
-          actorUserId: userId,
-          projectId: updatedProject.id,
-          type: 'project_status_changed',
-          description: `changed project status: ${projectStatusLabel(prevStatus)} → ${projectStatusLabel(nextStatus)}`
+    // One transaction: the status change + its reason record, the other fields and
+    // the "updated" audit row are saved together or not at all.
+    const updatedProject = await prisma.$transaction(async (tx) => {
+      if (statusChanged && nextStatus) {
+        await applyStatusChange(tx, {
+          projectId: id, storedStatus: existingProject.status, to: nextStatus, reason: parsedReason.reason, actorUserId: userId,
         });
       }
-      await activityService.logActivity({
-        actorUserId: userId,
-        projectId: updatedProject.id,
-        type: 'project_updated',
-        description: `Updated project '${updatedProject.name}'`
+      const p = await tx.projects.update({
+        where: { id },
+        data: updateData,
+        include: { owner: true, project_members: { include: { user: true } } }
       });
-    }
+      await tx.activity_logs.create({
+        data: { actor_user_id: userId, project_id: p.id, type: 'project_updated', description: `Updated project '${p.name}'` },
+      });
+      return p;
+    });
 
     res.status(200).json({ success: true, message: 'Project updated successfully', data: await formatProject(updatedProject) });
   } catch (error) {
+    if (error instanceof StatusConflictError) return res.status(409).json({ success: false, message: STATUS_CONFLICT_MESSAGE });
     console.error('Error updating project:', error);
     res.status(500).json({ success: false, message: 'Server error updating project' });
   }
@@ -399,53 +380,47 @@ export const updateProject = async (req: Request, res: Response) => {
 
 /**
  * PATCH /projects/:id/status — change ONLY a project's saved status (drag-and-drop
- * between status tabs, or the status dropdown). Same guards as PUT /projects/:id
- * (project.edit + project role admin/editor; global admins bypass) and the same
- * status/archive rules (statusChangeData), but no other field is read or written.
- * Unknown statuses are rejected — unlike the Edit form, nothing falls back to Active.
+ * between status tabs, or the status dropdown), with an optional reason. Same
+ * guards as PUT /projects/:id (project.edit + project role admin/editor; global
+ * admins bypass). Retired and unknown statuses are rejected — nothing falls back
+ * to Active. The status and its audit row (metadata: fromStatus, toStatus,
+ * reason) are saved atomically; the archive flag is not touched.
  */
 export const updateProjectStatus = async (req: Request, res: Response) => {
   try {
     const id = req.params.id as string;
     const raw = (req.body as any)?.status;
-    if (typeof raw !== 'string' || !isKnownProjectStatus(raw)) {
-      return res.status(400).json({ success: false, message: 'A valid project status is required' });
-    }
+    const statusError = projectStatusError(raw);
+    if (statusError) return res.status(400).json({ success: false, message: statusError });
+    const parsedReason = parseStatusReason((req.body as any)?.reason);
+    if ('error' in parsedReason) return res.status(400).json({ success: false, message: parsedReason.error });
     const nextStatus = normalizeProjectStatus(raw);
 
     const existing = await prisma.projects.findUnique({ where: { id } });
     if (!existing) return res.status(404).json({ success: false, message: 'Project not found' });
 
-    const fromStatus = projectStatusBucket(existing);
-    if (fromStatus === nextStatus) {
+    if (normalizeProjectStatus(existing.status) === nextStatus) {
       // Already there (e.g. a repeated drop): nothing to write or audit.
       const { status, is_archived, updatedAt } = existing;
       return res.status(200).json({ success: true, unchanged: true, data: { id, status, is_archived, updatedAt } });
     }
 
-    const updated = await prisma.projects.update({
-      where: { id },
-      data: statusChangeData(existing, nextStatus).data,
-      select: { id: true, status: true, is_archived: true, updatedAt: true },
+    const updated = await prisma.$transaction(async (tx) => {
+      await applyStatusChange(tx, {
+        projectId: id, storedStatus: existing.status, to: nextStatus, reason: parsedReason.reason, actorUserId: (req as any).userId,
+      });
+      return tx.projects.findUniqueOrThrow({ where: { id }, select: { id: true, status: true, is_archived: true, updatedAt: true } });
     });
 
-    const userId = (req as any).userId;
-    if (userId) {
-      await activityService.logActivity({
-        actorUserId: userId,
-        projectId: id,
-        type: 'project_status_changed',
-        description: `changed project status: ${projectStatusLabel(fromStatus)} → ${projectStatusLabel(nextStatus)}`,
-      });
-    }
-
-    res.status(200).json({ success: true, message: 'Project status updated', data: updated });
+    res.status(200).json({ success: true, message: 'Project status updated', data: { ...updated, reason: parsedReason.reason } });
   } catch (error) {
+    if (error instanceof StatusConflictError) return res.status(409).json({ success: false, message: STATUS_CONFLICT_MESSAGE });
     console.error('Error updating project status:', error);
     res.status(500).json({ success: false, message: 'Server error updating project status' });
   }
 };
 
+/** Archive = set the archive FLAG only. The project keeps its real status. */
 export const archiveProject = async (req: Request, res: Response) => {
   try {
     const id = req.params.id as string;
@@ -453,16 +428,9 @@ export const archiveProject = async (req: Request, res: Response) => {
     const existing = await prisma.projects.findUnique({ where: { id } });
     if (!existing) return res.status(404).json({ success: false, message: 'Project not found' });
 
-    // Preserve the pre-archive status exactly once — if it's already archived,
-    // keep whatever was stored so re-archiving never clobbers the real status.
-    const priorStatus = existing.is_archived
-      ? ((existing as any).status_before_archive ?? null)
-      : existing.status;
-
     const project = await prisma.projects.update({
       where: { id },
-      // Data integrity: an archived project ALWAYS has status = 'archived'.
-      data: { is_archived: true, status: 'archived', status_before_archive: priorStatus },
+      data: { is_archived: true },
       include: { owner: true, project_members: { include: { user: true } } }
     });
 
@@ -490,14 +458,18 @@ export const restoreProject = async (req: Request, res: Response) => {
     const existing = await prisma.projects.findUnique({ where: { id } });
     if (!existing) return res.status(404).json({ success: false, message: 'Project not found' });
 
-    // Restore the status captured at archive time. Fall back to 'active' when
-    // there's nothing valid to restore (never leave it as 'archived').
-    let restoredStatus = (existing as any).status_before_archive as string | null;
-    if (!restoredStatus || restoredStatus.toLowerCase() === 'archived') restoredStatus = 'active';
+    // Restore = clear the archive FLAG; the project keeps its real status. Only a
+    // legacy row still stored as 'archived' (not yet mapped) gets its pre-archive
+    // status back (Active when that is missing or not a live status).
+    const legacy = ['archived', 'archive'].includes(statusKey(existing.status));
+    const before = existing.status_before_archive;
+    const data = legacy
+      ? { is_archived: false, status: before && !projectStatusError(before) ? normalizeProjectStatus(before) : 'active', status_before_archive: null }
+      : { is_archived: false };
 
     const project = await prisma.projects.update({
       where: { id },
-      data: { is_archived: false, status: restoredStatus, status_before_archive: null },
+      data,
       include: { owner: true, project_members: { include: { user: true } } }
     });
 
@@ -594,9 +566,25 @@ export const getProjectsReport = async (req: Request, res: Response) => {
       orderBy: { createdAt: 'desc' },
     });
 
+    // Each project's LATEST status transition and its reason (null when that
+    // transition had none — an older reason is never borrowed). Only the ids
+    // already visible above are looked up, so the scope can't widen. One query.
+    const transitions = projects.length
+      ? await prisma.activity_logs.findMany({
+          where: { project_id: { in: projects.map((p) => p.id) }, type: 'project_status_changed' },
+          orderBy: [{ created_at: 'desc' }, { id: 'desc' }],
+          select: { project_id: true, metadata: true },
+        })
+      : [];
+    const latestReason = new Map<string, string | null>();
+    for (const t of transitions) {
+      if (t.project_id && !latestReason.has(t.project_id)) latestReason.set(t.project_id, statusReasonOf(t.metadata));
+    }
+
     res.status(200).json({
       projects: projects.map(({ project_members, ...p }) => ({
         ...p,
+        statusChangeReason: latestReason.get(p.id) ?? null,
         assignees: project_members
           .map((pm) => pm.user)
           .filter((u) => u && !hasGlobalAdminRole(u.role))

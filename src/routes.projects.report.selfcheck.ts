@@ -71,6 +71,33 @@ Object.defineProperty(prisma, 'projects', {
   },
   configurable: true, writable: true,
 });
+// Status transitions (newest last here; the stub sorts like the real query).
+const MAL_REASON = 'ക്ലയന്റ് അംഗീകാരം കാത്തിരിക്കുന്നു';
+const LOGS = [
+  { project_id: 'one', created_at: new Date('2026-06-01'), id: 1, metadata: { reason: 'old reason' } },
+  { project_id: 'one', created_at: new Date('2026-06-02'), id: 2, metadata: { fromStatus: 'on-hold', toStatus: 'active', reason: 'Client approved.' } },
+  { project_id: 'two', created_at: new Date('2026-06-01'), id: 3, metadata: { reason: 'stale reason' } },
+  { project_id: 'two', created_at: new Date('2026-06-03'), id: 4, metadata: { fromStatus: 'active', toStatus: 'on-hold', reason: null } },
+  { project_id: 'many', created_at: new Date('2026-06-03'), id: 5, metadata: { reason: MAL_REASON } },
+  { project_id: 'many', created_at: new Date('2026-06-03'), id: 6, metadata: null }, // same instant, newer id → wins
+  { project_id: 'old', created_at: new Date('2026-06-04'), id: 7, metadata: { reason: '  Superseded by v2  ' } },
+  { project_id: 'adminOnly', created_at: new Date('2026-06-05'), id: 8, metadata: { reason: 'admin-only secret' } },
+];
+let logCalls = 0;
+let lastLogWhere: any = null;
+Object.defineProperty(prisma, 'activity_logs', {
+  value: {
+    findMany: async ({ where }: any) => {
+      logCalls++;
+      lastLogWhere = where;
+      return LOGS
+        .filter((l) => where.project_id.in.includes(l.project_id) && where.type === 'project_status_changed')
+        .sort((a, b) => b.created_at.getTime() - a.created_at.getTime() || b.id - a.id)
+        .map(({ project_id, metadata }) => ({ project_id, metadata }));
+    },
+  },
+  configurable: true, writable: true,
+});
 
 const { issueToken } = await import('./utils/authToken.js');
 const routes = (await import('./routes/project.routes.js')).default;
@@ -118,10 +145,24 @@ try {
     && one.updatedAt === UPDATED.toISOString(), 'name / status / category / description / dates / updatedAt from the record');
   const two = row(admin, 'two');
   ok(two?.endDate === null && two.description === null && two.category === null, 'missing due date / description / category → null');
-  ok(row(admin, 'old')?.is_archived === true, 'is_archived passed through (PDF buckets it as Archived)');
+  ok(row(admin, 'old')?.is_archived === true && row(admin, 'old')?.status === 'completed', 'is_archived passed through; archived project keeps its real status');
   ok(one && !('project_members' in one) && !JSON.stringify(admin.json).includes('"role"'), 'no member roles / raw rows leaked');
 
   // Access.
+  // Status Change Reason = the LATEST transition's reason, scoped to visible projects.
+  ok(row(admin, 'one')?.statusChangeReason === 'Client approved.', 'latest transition reason (not an older one)');
+  ok(row(admin, 'two')?.statusChangeReason === null, 'latest transition without a reason → null (older reason never borrowed)');
+  ok(row(admin, 'many')?.statusChangeReason === null, 'same timestamp → higher id is the latest');
+  ok(row(admin, 'old')?.statusChangeReason === 'Superseded by v2', 'reason trimmed; archived project included');
+  ok(row(admin, 'adminOnly')?.statusChangeReason === 'admin-only secret', 'admin sees reasons on every project');
+  logCalls = 0;
+  const devReport = await get(2);
+  ok(logCalls === 1 && JSON.stringify([...lastLogWhere.project_id.in].sort()) === '["many","one","two"]',
+    'reasons looked up in ONE query, only for the visible projects');
+  ok(!JSON.stringify(devReport.json).includes('admin-only secret'), 'no reason from a project the caller cannot see');
+  LOGS.splice(5, 1); // drop the null-metadata row → the Malayalam reason becomes the latest
+  ok(row(await get(1), 'many')?.statusChangeReason === MAL_REASON, 'Malayalam reason passed through unchanged');
+
   ok((await get(8)).status === 403, 'user without project.view → 403');
   ok((await fetch(`${base}/report`)).status === 401, 'no token → 401');
 } finally {

@@ -73,7 +73,9 @@ stub('project_members', {
     return m ? { project_id, user_id, role: m.role } : null;
   },
 });
-stub('activity_logs', { create: async () => ({}) });
+stub('activity_logs', { create: async () => ({}), findMany: async () => [] });
+// Interactive transactions (PUT saves its audit rows atomically) run on the same stubs.
+(prisma as any).$transaction = async (fn: (tx: any) => Promise<unknown>) => fn(prisma);
 
 const { issueToken } = await import('./utils/authToken.js');
 const routes = (await import('./routes/project.routes.js')).default;
