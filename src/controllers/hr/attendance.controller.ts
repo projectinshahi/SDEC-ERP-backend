@@ -623,6 +623,8 @@ export interface MonthlyAttendanceDay {
   kind: 'recorded' | 'no_record' | 'weekly_off' | 'holiday' | 'future';
   holiday: string | null;
   attendance: MyAttendanceDay | null; // only for kind === 'recorded'
+  /** The HR Note (attendance.notes) of this employee's row for this date, as stored; null when none. */
+  note: string | null;
 }
 
 /**
@@ -637,6 +639,11 @@ export interface MonthlyAttendanceDay {
  * attendance row dated earlier (the row stays in the DB): the month starts at the
  * join date, and a month entirely before it returns notJoined with no days.
  * Weekly offs, holidays and future dates are labelled and not counted.
+ *
+ * HR Notes come from attendance.notes (what Daily Attendance shows as "HR Note"),
+ * read here rather than in buildMyAttendance so the employee's own My Attendance
+ * and the AI tool keep not exposing them. Same employee + date range, so a note is
+ * never shown for another employee or before the join date.
  */
 export const getEmployeeMonthlyAttendance = async (req: Request, res: Response): Promise<any> => {
   try {
@@ -669,7 +676,7 @@ export const getEmployeeMonthlyAttendance = async (req: Request, res: Response):
     const start = joinDate && joinDate > monthStart ? joinDate : monthStart;
     const notJoined = start > monthEnd; // the whole month is before the join date
 
-    const [report, hol] = await Promise.all([
+    const [report, hol, noteRows] = await Promise.all([
       notJoined ? null : buildMyAttendance(employeeId, start, monthEnd, today),
       // company_holidays has DRIFTED: initDb/schema.prisma (and production) name the
       // column `holiday_name`, an older table (the dev DB) has `name`. Selecting either
@@ -682,8 +689,16 @@ export const getEmployeeMonthlyAttendance = async (req: Request, res: Response):
           WHERE h.is_optional = false AND h.holiday_date BETWEEN $1::date AND $2::date;`,
         start, monthEnd,
       ),
+      notJoined ? [] : prisma.$queryRawUnsafe<{ d: string; note: string }[]>(
+        `SELECT to_char(a.date, 'YYYY-MM-DD') AS d, a.notes AS note
+           FROM attendance a
+          WHERE a.employee_id = $1 AND a.date::date BETWEEN $2::date AND $3::date
+            AND btrim(COALESCE(a.notes, '')) <> '';`,
+        employeeId, start, monthEnd,
+      ),
     ]);
     const holidays = new Map<string, string>(hol.map((h) => [h.d, h.name]));
+    const notes = new Map<string, string>(noteRows.map((n) => [n.d, n.note]));
     const counted = new Map<string, MyAttendanceDay>((report?.daily ?? []).map((d) => [d.date, d]));
     const weekly = createWorkingCalendar(); // the shared weekly-off rule (no holidays → off days only)
 
@@ -696,7 +711,7 @@ export const getEmployeeMonthlyAttendance = async (req: Request, res: Response):
         : holidays.has(cur) ? 'holiday'
         : day ? (day.recorded ? 'recorded' : 'no_record')
         : 'future';
-      days.push({ date: cur, dow: new Date(`${cur}T00:00:00Z`).getUTCDay(), kind, holiday: holidays.get(cur) ?? null, attendance: day?.recorded ? day : null });
+      days.push({ date: cur, dow: new Date(`${cur}T00:00:00Z`).getUTCDay(), kind, holiday: holidays.get(cur) ?? null, attendance: day?.recorded ? day : null, note: notes.get(cur) ?? null });
     }
     const count = (k: MonthlyAttendanceDay['kind']) => days.filter((d) => d.kind === k).length;
 

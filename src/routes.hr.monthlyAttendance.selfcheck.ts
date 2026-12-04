@@ -47,19 +47,24 @@ const holidays = [
 ];
 const row = (date: string, status: string, work_hours: number, check_in: string | null = null, check_out: string | null = null) =>
   ({ employee_id: 10, date_ymd: date, check_in, lunch_out: null, lunch_in: null, check_out, work_hours, status, late_checkin: status === 'late', late_after_lunch: false, leave_type: null });
-const attendance = [
-  row('2026-09-30', 'present', 8, '09:00:00', '17:00:00'), // outside the month
-  row('2026-10-01', 'present', 8, '09:00:00', '17:00:00'),
+// HR Notes live on the attendance row (attendance.notes), as Daily Attendance saves them.
+const LONG_NOTE = 'Arrived late due to a client call that ran over.\nManager approved; follow up on the pending timesheet before Friday. Long note text. Long note text. Long note text. Long note text. Long note text. Long note text. Long note text. Long note text. Long note text. Long note text. Long note text. Long note text. ';
+const attendance: (ReturnType<typeof row> & { notes?: string | null })[] = [
+  { ...row('2026-09-30', 'present', 8, '09:00:00', '17:00:00'), notes: 'September note' }, // outside the month
+  { ...row('2026-10-01', 'present', 8, '09:00:00', '17:00:00'), notes: 'Client visit in the afternoon.' },
   row('2026-10-02', 'present', 8, '09:00:00', '17:00:00'), // on a holiday → not counted
-  row('2026-10-03', 'late', 7.5, '10:30:00', '18:00:00'),
-  row('2026-10-04', 'present', 6, '09:00:00', '15:00:00'), // on a Sunday → not counted
-  row('2026-10-05', 'absent', 0),                           // RECORDED absent
+  { ...row('2026-10-03', 'late', 7.5, '10:30:00', '18:00:00'), notes: LONG_NOTE },
+  { ...row('2026-10-04', 'present', 6, '09:00:00', '15:00:00'), notes: 'Worked Sunday for the release.' }, // on a Sunday → not counted
+  { ...row('2026-10-05', 'absent', 0), notes: '   ' },     // RECORDED absent; blank note
   row('2026-10-06', 'half_day', 4, '09:00:00', null),
   row('2026-10-07', 'leave_full_day', 0),
   row('2026-10-08', 'leave_half_day', 3.75),
   // Employee 12 (joins 2026-10-14) has rows dated BEFORE joining: they must still show and count.
-  { ...row('2026-10-07', 'present', 8, '09:00:00', '17:00:00'), employee_id: 12 },
+  { ...row('2026-10-07', 'present', 8, '09:00:00', '17:00:00'), employee_id: 12, notes: 'pre-join note' },
   { ...row('2026-09-15', 'present', 7, '10:00:00', '17:00:00'), employee_id: 12 },
+  // A Sunday after joining: listed as a weekly off (not counted), so section 5's totals stay as they are.
+  { ...row('2026-10-18', 'present', 4, '10:00:00', '14:00:00'), employee_id: 12, notes: 'First week induction.' },
+  { ...row('2026-10-01', 'present', 8, '09:00:00', '17:00:00'), employee_id: 11, notes: 'Hana private note' }, // same date, other employee
 ];
 
 const HOLIDAY_COLUMN_SELECTED_DIRECTLY = /,\s*(holiday_)?name\s+FROM\s+company_holidays/i;
@@ -78,6 +83,12 @@ prisma.$queryRawUnsafe = async (sql: string, ...args: any[]): Promise<any[]> => 
   }
   if (sql.includes('FROM employees e') && sql.includes('e.id = $1')) return employees.filter((e) => e.id === Number(args[0]));
   if (sql.includes('FROM employees e') && sql.includes('e.user_id = $1')) return employees.filter((e) => e.user_id === Number(args[0]));
+  if (sql.includes('AS note') && sql.includes('FROM attendance a') && sql.includes('a.employee_id = $1')) {
+    // The HR-notes query: this employee, this range, non-blank notes only.
+    return attendance
+      .filter((r) => r.employee_id === Number(args[0]) && r.date_ymd >= args[1] && r.date_ymd <= args[2] && (r.notes ?? '').trim() !== '')
+      .map((r) => ({ d: r.date_ymd, note: r.notes }));
+  }
   if (sql.includes('FROM attendance a') && sql.includes('a.employee_id = $1')) {
     return attendance.filter((r) => r.employee_id === Number(args[0]) && r.date_ymd >= args[1] && r.date_ymd <= args[2]);
   }
@@ -194,6 +205,34 @@ const monthly = (q: string, userId?: number) => get(`/api/hr/attendance/monthly?
     '7a December 2026 returns 200 with every date (holiday query works on the production column name)');
   const decNew = await monthly('employeeId=12&month=2026-12', 2);
   ok(decNew.status === 200 && decNew.body.days.length === 31, '7b December 2026 for an employee who joined earlier (Oct 14) lists the full month');
+}
+
+// ── 8. HR Notes (attendance.notes) against the right employee and date ──
+{
+  const r = await monthly('employeeId=10&month=2026-10', 2);
+  const at = (d: string) => r.body.days.find((x: any) => x.date === d);
+  ok(at('2026-10-01').note === 'Client visit in the afternoon.', '8a a recorded day shows its HR Note');
+  ok(at('2026-10-03').note === LONG_NOTE, '8b a long multi-line note arrives complete and unchanged');
+  ok(at('2026-10-06').note === null && at('2026-10-09').note === null && at('2026-10-05').note === null,
+    '8c no note, no row, or a blank note → null (the UI shows —)');
+  ok(at('2026-10-04').note === 'Worked Sunday for the release.', '8d a note on a weekly-off record stays on its own date');
+  ok(r.body.days.filter((d: any) => d.note).length === 3, '8e exactly the three non-blank October notes: one per date, none duplicated');
+  ok(!JSON.stringify(r.body).includes('Hana private note') && !JSON.stringify(r.body).includes('September note'),
+    "8f no other employee's note and no note outside the month");
+  const hana = await monthly('employeeId=11&month=2026-10', 2);
+  ok(hana.body.days.find((d: any) => d.date === '2026-10-01')?.note === 'Hana private note' && !JSON.stringify(hana.body).includes('Client visit'),
+    "8g same date, other employee → that employee's own note only");
+  const joiner = await monthly('employeeId=12&month=2026-10', 2);
+  ok(joiner.body.days.find((d: any) => d.date === '2026-10-18')?.note === 'First week induction.' && !JSON.stringify(joiner.body).includes('pre-join note'),
+    "8h joining month: notes from the join date on; a pre-join row's note is never shown");
+  const sep = await monthly('employeeId=12&month=2026-09', 2);
+  ok(sep.status === 200 && sep.body.notJoined === true && sep.body.days.length === 0, '8i not-joined month → no days, so no notes');
+  const s = r.body.summary;
+  ok(s.workingDays === 26 && s.present === 2 && s.absent === 21 && s.totalHours === 23.25, '8j summary unchanged by notes');
+  const refused = await monthly('employeeId=10&month=2026-10', 3);
+  ok(refused.status === 403 && !JSON.stringify(refused.body).includes('Client visit'), '8k without hr.attendance.view → 403, no note leaked');
+  const me = await get('/api/hr/attendance/me?startDate=2026-10-01&endDate=2026-10-31', 3);
+  ok(me.status === 200 && !JSON.stringify(me.body).includes('Client visit'), "8l the employee's own My Attendance still does not expose HR Notes");
 }
 
 ok(writes === 0, '6 the endpoint never writes');

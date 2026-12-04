@@ -550,14 +550,17 @@ export const getProjectMembers = async (req: Request, res: Response) => {
  * PDF: EVERY project the caller may see (same scope as GET /projects — never
  * narrowed by the page's search, status tab or category), in one query.
  *
- * Completed projects are left out: the NORMALISED status is checked (so 'done',
- * 'closed', 'complete' are caught too), in JS rather than a DB filter because
- * stored spellings vary. Archived projects that aren't completed stay in.
+ * Completed, Planning and Cancelled projects are left out (REPORT_EXCLUDED_STATUSES):
+ * the NORMALISED status is checked (so 'done', 'planned', 'canceled' etc. are caught
+ * too), in JS rather than a DB filter because stored spellings vary. Archived
+ * projects with any other status stay in.
  *
  * Assignees = each project's members MINUS anyone holding a global-admin role
  * (Admin/SuperAdmin sit on projects for administrative access, not as developers).
  * Identified by role, never by name/email. Read-only: nothing is written.
  */
+const REPORT_EXCLUDED_STATUSES = new Set(['completed', 'planning', 'cancelled']);
+
 export const getProjectsReport = async (req: Request, res: Response) => {
   try {
     const projects = (await prisma.projects.findMany({
@@ -567,7 +570,7 @@ export const getProjectsReport = async (req: Request, res: Response) => {
         project_members: { select: { user: { select: { name: true, role: true } } } },
       },
       orderBy: { createdAt: 'desc' },
-    })).filter((p) => normalizeProjectStatus(p.status) !== 'completed');
+    })).filter((p) => !REPORT_EXCLUDED_STATUSES.has(normalizeProjectStatus(p.status)));
 
     // Each project's LATEST status transition and its reason (null when that
     // transition had none — an older reason is never borrowed). Only the ids
