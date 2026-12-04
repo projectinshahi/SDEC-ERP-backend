@@ -9,6 +9,7 @@ import {
   deleteProject,
   getProjectMembers,
   getProjectsReport,
+  updateProjectStatus,
   addProjectMember,
   updateProjectMemberRole,
   removeProjectMember,
@@ -57,6 +58,8 @@ router.get('/:id', authenticate, getProjectById);
 
 // Project Settings / Details
 router.put('/:id', checkPermission('project.edit'), checkProjectRole(['admin', 'editor']), updateProject);
+// Status-only change (drag-and-drop / status dropdown) — exactly the same guards as PUT /:id.
+router.patch('/:id/status', checkPermission('project.edit'), checkProjectRole(['admin', 'editor']), updateProjectStatus);
 router.patch('/:id/archive', checkPermission('project.delete'), checkProjectRole(['admin']), archiveProject);
 router.patch('/:id/restore', checkPermission('project.delete'), checkProjectRole(['admin']), restoreProject);
 router.delete('/:id', checkPermission('project.delete'), checkProjectRole(['admin']), deleteProject);

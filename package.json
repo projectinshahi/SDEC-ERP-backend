@@ -18,6 +18,7 @@
     "test:project-report": "npx tsx src/routes.projects.report.selfcheck.ts",
     "test:project-create": "npx tsx src/routes.projects.create.selfcheck.ts",
     "test:project-status-counts": "npx tsx src/projectStatusCounts.selfcheck.ts",
+    "test:project-status": "npx tsx src/routes.projects.status.selfcheck.ts",
     "test:push": "npx tsx src/services/push.service.selfcheck.ts"
   },
   "prisma": {
