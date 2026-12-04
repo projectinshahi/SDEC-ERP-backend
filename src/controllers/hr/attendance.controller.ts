@@ -620,7 +620,7 @@ export interface MonthlyAttendanceDay {
   date: string;
   dow: number; // 0=Sun … 6=Sat
   /** recorded / no_record are the counted working days (no_record = counted as Absent, the existing rule). */
-  kind: 'recorded' | 'no_record' | 'weekly_off' | 'holiday' | 'before_join' | 'future';
+  kind: 'recorded' | 'no_record' | 'weekly_off' | 'holiday' | 'future';
   holiday: string | null;
   attendance: MyAttendanceDay | null; // only for kind === 'recorded'
 }
@@ -631,11 +631,12 @@ export interface MonthlyAttendanceDay {
  * HR monthly view of ONE employee (read-only). Gated exactly like GET /attendance
  * (hr.attendance.view): whoever may list every employee's attendance may see one
  * employee's month. Counted days, statuses, hours and totals come from
- * buildMyAttendance/summarizeMyAttendance, so they match My Attendance; the only
- * difference is the AI personal tool's join-date rule (a pre-join day WITHOUT a
- * record is not a working day, never Absent; a recorded day always shows and
- * counts). Every other date of the month is labelled
- * (weekly off / holiday / before joining / future) and not counted.
+ * buildMyAttendance/summarizeMyAttendance, so they match My Attendance.
+ *
+ * Nothing before the employee's join date is shown or counted, not even an
+ * attendance row dated earlier (the row stays in the DB): the month starts at the
+ * join date, and a month entirely before it returns notJoined with no days.
+ * Weekly offs, holidays and future dates are labelled and not counted.
  */
 export const getEmployeeMonthlyAttendance = async (req: Request, res: Response): Promise<any> => {
   try {
@@ -665,32 +666,29 @@ export const getEmployeeMonthlyAttendance = async (req: Request, res: Response):
     const monthStart = `${month}-01`;
     const monthEnd = `${month}-${String(new Date(Date.UTC(y, m, 0)).getUTCDate()).padStart(2, '0')}`;
     const joinDate: string | null = emp.join_date || null;
+    const start = joinDate && joinDate > monthStart ? joinDate : monthStart;
+    const notJoined = start > monthEnd; // the whole month is before the join date
 
     const [report, hol] = await Promise.all([
-      buildMyAttendance(employeeId, monthStart, monthEnd, today),
+      notJoined ? null : buildMyAttendance(employeeId, start, monthEnd, today),
       prisma.$queryRawUnsafe<any[]>(
         `SELECT to_char(holiday_date, 'YYYY-MM-DD') AS d, name FROM company_holidays
           WHERE is_optional = false AND holiday_date BETWEEN $1::date AND $2::date;`,
-        monthStart, monthEnd,
+        start, monthEnd,
       ),
     ]);
     const holidays = new Map<string, string>(hol.map((h) => [h.d, h.name]));
-    // A real attendance row is always shown and counted (even one dated before the
-    // join date). Only a working day before joining WITHOUT a row is dropped, so it is
-    // never a synthesized Absent (the AI personal tool's join-date rule).
-    const countedDays = report.daily.filter((d) => d.recorded || !joinDate || d.date >= joinDate);
-    const counted = new Map<string, MyAttendanceDay>(countedDays.map((d) => [d.date, d]));
+    const counted = new Map<string, MyAttendanceDay>((report?.daily ?? []).map((d) => [d.date, d]));
     const weekly = createWorkingCalendar(); // the shared weekly-off rule (no holidays → off days only)
 
     // Precedence mirrors buildMyAttendance: weekly off / holiday are never working days;
-    // a working day is counted if listed, otherwise it is before joining or after today.
+    // a working day is counted if listed, otherwise it is after today.
     const days: MonthlyAttendanceDay[] = [];
-    for (let cur = monthStart; cur <= monthEnd; cur = addDaysISO(cur, 1)) {
+    for (let cur = start; cur <= monthEnd; cur = addDaysISO(cur, 1)) {
       const day = counted.get(cur);
       const kind: MonthlyAttendanceDay['kind'] = !weekly.isWorkingDay(cur) ? 'weekly_off'
         : holidays.has(cur) ? 'holiday'
         : day ? (day.recorded ? 'recorded' : 'no_record')
-        : joinDate && cur < joinDate ? 'before_join'
         : 'future';
       days.push({ date: cur, dow: new Date(`${cur}T00:00:00Z`).getUTCDay(), kind, holiday: holidays.get(cur) ?? null, attendance: day?.recorded ? day : null });
     }
@@ -700,13 +698,13 @@ export const getEmployeeMonthlyAttendance = async (req: Request, res: Response):
       success: true,
       employee: emp,
       month,
+      notJoined,
       summary: {
-        ...summarizeMyAttendance(countedDays),
+        ...(report?.summary ?? summarizeMyAttendance([])),
         noRecord: count('no_record'), // subset of absent: working days with no attendance row
         holidays: count('holiday'),
         weeklyOffs: count('weekly_off'),
         upcoming: count('future'),
-        beforeJoin: count('before_join'),
       },
       days,
     });
