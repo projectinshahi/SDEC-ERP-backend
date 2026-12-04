@@ -6,10 +6,11 @@
  * buildMyAttendance) over real HTTP. Only the database is stubbed.
  *
  * Properties: GET /hr/attendance/monthly is gated like GET /hr/attendance
- * (hr.attendance.view); month bounds are validated; every date of the month is
- * labelled (weekly off / holiday / no record / recorded / before joining /
- * future); totals equal summarizeMyAttendance and the My Attendance page; the
- * endpoint never writes.
+ * (hr.attendance.view); month bounds are validated; every date of the month
+ * from the join date on is labelled (weekly off / holiday / no record /
+ * recorded / future), nothing before joining is listed or counted; totals
+ * equal summarizeMyAttendance and the My Attendance page; the endpoint never
+ * writes.
  */
 process.env.AUTH_TOKEN_SECRET ||= 'hr-monthly-selfcheck-secret-0123456789abcdef';
 process.env.NODE_ENV ||= 'test';
@@ -148,7 +149,7 @@ const monthly = (q: string, userId?: number) => get(`/api/hr/attendance/monthly?
 
   const s = r.body.summary;
   ok(s.workingDays === 26 && s.present === 2 && s.absent === 21 && s.noRecord === 20 && s.halfDay === 2 && s.fullDayLeave === 1 && s.lateMarks === 1, '3h totals: 26 working days, 2 present, 21 absent (20 with no record), 2 half day, 1 leave, 1 late');
-  ok(s.holidays === 1 && s.weeklyOffs === 4 && s.upcoming === 0 && s.beforeJoin === 0 && s.totalHours === 23.25, '3i 1 holiday, 4 weekly offs, 23.25 h');
+  ok(s.holidays === 1 && s.weeklyOffs === 4 && s.upcoming === 0 && s.totalHours === 23.25, '3i 1 holiday, 4 weekly offs, 23.25 h');
 
   // ── 4. totals == summarizeMyAttendance == the My Attendance page ──────
   const pick = (x: any) => JSON.stringify([x.workingDays, x.present, x.absent, x.halfDay, x.fullDayLeave, x.lateMarks, x.totalHours, x.attendancePct]);
@@ -160,19 +161,24 @@ const monthly = (q: string, userId?: number) => get(`/api/hr/attendance/monthly?
   ok(days.filter((d) => d.kind === 'recorded' || d.kind === 'no_record').length === s.workingDays, '4d counted days in the grid == workingDays');
 }
 
-// ── 5. join-date clamp ────────────────────────────────────────────────────
+// ── 5. join date: nothing before it is shown or counted ───────────────────
+// Employee 12 joins 2026-10-14 and has rows dated 2026-10-07 and 2026-09-15.
 {
   const r = await monthly('employeeId=12&month=2026-10', 2);
   const s = r.body.summary;
-  const at = (d: string) => r.body.days.find((x: any) => x.date === d);
-  ok(at('2026-10-13').kind === 'before_join' && at('2026-10-02').kind === 'holiday' && at('2026-10-11').kind === 'weekly_off' && at('2026-10-14').kind === 'no_record', '5a working days before joining are "before_join"; holiday/weekly off keep their label');
-  ok(at('2026-10-07').kind === 'recorded' && at('2026-10-07').attendance?.status === 'present', '5a2 a RECORDED day before the join date is still shown as recorded');
-  ok(s.beforeJoin === 9 && s.workingDays === 17 && s.absent === 16 && s.present === 1, '5b unrecorded pre-join days are not Absent; the recorded pre-join day counts (16 from Oct 14 + 1)');
+  const days = r.body.days;
+  ok(r.status === 200 && r.body.notJoined === false && days[0]?.date === '2026-10-14' && days.length === 18 && days.at(-1)?.date === '2026-10-31',
+    '5a the joining month starts at the join date (Oct 14-31, 18 days)');
+  ok(!days.some((d: any) => d.date < '2026-10-14'), '5b no date before joining is listed (not the Oct 7 record, not the Oct 2 holiday)');
+  ok(s.workingDays === 16 && s.absent === 16 && s.present === 0 && s.totalHours === 0 && s.holidays === 0 && s.weeklyOffs === 2,
+    '5c the pre-join record is not counted (16 working days, 0 present, 0 h)');
   const sep = await monthly('employeeId=12&month=2026-09', 2);
-  ok(sep.status === 200 && sep.body.summary.workingDays === 1 && sep.body.summary.present === 1
-    && sep.body.days.find((d: any) => d.date === '2026-09-15')?.kind === 'recorded'
-    && sep.body.days.filter((d: any) => d.date !== '2026-09-15').every((d: any) => ['before_join', 'weekly_off'].includes(d.kind)),
-    '5c a month entirely before joining: only its recorded day is counted; the rest is before_join / weekly_off');
+  ok(sep.status === 200 && sep.body.notJoined === true && sep.body.days.length === 0
+    && sep.body.summary.workingDays === 0 && sep.body.summary.present === 0 && sep.body.summary.totalHours === 0,
+    '5d a month entirely before joining: notJoined, no days, nothing counted (its Sep 15 record ignored)');
+  const nov = await monthly('employeeId=12&month=2026-11', 2);
+  ok(nov.status === 200 && nov.body.notJoined === false && nov.body.days[0]?.date === '2026-11-01' && nov.body.days.length === 30,
+    '5e a month after joining lists every date');
 }
 
 ok(writes === 0, '6 the endpoint never writes');
