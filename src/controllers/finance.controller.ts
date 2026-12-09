@@ -1,5 +1,6 @@
 import { Request, Response } from 'express';
 import prisma from '../config/db.js';
+import { permissionGranted } from '../utils/salesPermissions.js';
 
 /**
  * Finance module (Phase 1) — Income + Expense CRUD, a unified transactions feed,
@@ -315,9 +316,15 @@ export const listTransactions = async (_req: Request, res: Response) => {
 /**
  * GET /finance/overview — live summary for the Dashboard + Reports:
  * total income, total expenses, net profit, counts, and recent transactions.
+ * The route admits finance.dashboard.view, finance.reports.view or finance.view.
+ * The transaction rows are Dashboard/Transactions data, not Reports data: a
+ * reports-only caller gets the totals the Reports page shows and no rows.
  */
-export const getOverview = async (_req: Request, res: Response) => {
+export const getOverview = async (req: Request, res: Response) => {
   try {
+    const perms: string[] = (req as any).userPermissions || [];
+    const showRows = (req as any).isGlobalAdmin === true
+      || ['finance.dashboard.view', 'finance.transactions.view'].some((key) => permissionGranted(perms, key));
     const txns = await buildTransactions();
     let totalIncome = 0;
     let totalExpenses = 0;
@@ -334,7 +341,7 @@ export const getOverview = async (_req: Request, res: Response) => {
       incomeCount,
       expenseCount,
       transactionCount: txns.length,
-      recentTransactions: txns.slice(0, 8),
+      ...(showRows && { recentTransactions: txns.slice(0, 8) }),
     });
   } catch (error) {
     console.error('Error building finance overview:', error);

@@ -298,9 +298,19 @@ export const saveAttendance = async (req: Request, res: Response) => {
 /**
  * GET /api/hr/attendance/summary
  */
-export const getAttendanceSummary = async (_req: Request, res: Response) => {
+export const getAttendanceSummary = async (req: Request, res: Response) => {
   try {
-    const summary = await prisma.$queryRawUnsafe<any[]>(`
+    // Optional ?date=YYYY-MM-DD narrows the counts to one day (Dashboard Home
+    // "Attendance today"); without it the all-time counts are returned as before.
+    const date = typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
+      ? req.query.date
+      : null;
+    const summary = date
+      ? await prisma.$queryRawUnsafe<any[]>(
+          'SELECT status, COUNT(*) as count FROM attendance WHERE date = $1::date GROUP BY status;',
+          date,
+        )
+      : await prisma.$queryRawUnsafe<any[]>(`
       SELECT
         status,
         COUNT(*) as count

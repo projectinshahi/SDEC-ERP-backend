@@ -25,7 +25,7 @@ import {
   bulkUpdateProjectMembers
 } from '../controllers/project.controller.js';
 
-import { authenticate, checkProjectRole, checkPermission } from '../middleware/auth.middleware.js';
+import { authenticate, checkProjectRole, checkPermission, checkAnyPermission } from '../middleware/auth.middleware.js';
 import { 
   getDocuments, 
   uploadDocument, 
@@ -47,7 +47,9 @@ router.get('/', authenticate, getProjects);
 
 // Global Analytics (must be before /:id routes). Authenticate-only: it powers the
 // always-visible Development dashboard home and is membership-scoped per caller.
-router.get('/global/analytics', authenticate, getGlobalAnalytics);
+// Dashboard Home metrics. Each metric group is also gated inside the controller
+// (projects → project.view, tasks → task.read, bugs → bugs.read).
+router.get('/global/analytics', checkAnyPermission(['project.view', 'task.read', 'bugs.read']), getGlobalAnalytics);
 // Projects Overview report (must be before /:id). Same visibility scope as GET /.
 router.get('/report', checkPermission('project.view'), getProjectsReport);
 router.get('/global/developer-performance', authenticate, checkPermission('project.developer_performance'), getDeveloperPerformance);
