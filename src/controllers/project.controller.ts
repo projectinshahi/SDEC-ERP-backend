@@ -4,6 +4,7 @@ import prisma from '../config/db.js';
 import { activityService } from '../services/activity.service.js';
 import { calculateSprintStatus, calculateWorkingDays, calculateTeamCapacity } from './kanban.controller.js';
 import { isGlobalAdmin, isDeveloperRole } from '../utils/roles.js';
+import { permissionGranted } from '../utils/salesPermissions.js';
 import { isErpAdminAccount } from '../utils/projectDesignation.js';
 import {
   normalizeProjectStatus, projectStatusError, projectStatusLabel, statusKey, statusReasonOf,
@@ -1400,6 +1401,15 @@ export const getGlobalAnalytics = async (req: Request, res: Response) => {
     const userId = Number((req as any).userId);
     const userRole = ((req as any).userRole || '').toLowerCase();
 
+    // Metric groups the caller may see (route: checkAnyPermission sets these). A
+    // group without its permission is neither computed nor sent — no zero placeholder.
+    const userPermissions: string[] = (req as any).userPermissions || [];
+    const can = (key: string) => (req as any).isGlobalAdmin === true || permissionGranted(userPermissions, key);
+    const showProjects = can('project.view');
+    const showTasks = can('task.read');
+    const showBugs = can('bugs.read');
+    const body: Record<string, unknown> = {};
+
     let projectIds: string[] = [];
 
     // Global admins (Founder / Super Admin, any spelling) see org-wide analytics.
@@ -1415,39 +1425,47 @@ export const getGlobalAnalytics = async (req: Request, res: Response) => {
       projectIds = userProjects.map(p => p.project_id);
 
       if (projectIds.length === 0) {
-        return res.status(200).json({
-          totalProjects: 0,
-          totalTasks: 0,
-          activeTasks: 0,
-          completedTasks: 0,
-          openBugs: 0,
-          teamMembers: 0,
-          projectsByCategory: []
-        });
+        if (showProjects) Object.assign(body, { totalProjects: 0, teamMembers: 0, projectsByCategory: [] });
+        if (showTasks) Object.assign(body, { totalTasks: 0, activeTasks: 0, completedTasks: 0 });
+        if (showBugs) body.openBugs = 0;
+        return res.status(200).json(body);
       }
     }
 
-    const whereClause = isGlobalAdmin(userRole) ? {} : { id: { in: projectIds } };
-    const totalProjects = await prisma.projects.count({ where: whereClause });
+    if (showProjects) {
+      const whereClause = isGlobalAdmin(userRole) ? {} : { id: { in: projectIds } };
+      const totalProjects = await prisma.projects.count({ where: whereClause });
 
-    // Projects-by-category distribution (live; JS grouping — Prisma groupBy OOMs the compiler here).
-    const categoryRows = await prisma.projects.findMany({ where: whereClause, select: { category: true } });
-    const catMap = new Map<string, number>();
-    for (const r of categoryRows) {
-      const label = r.category && r.category.trim() ? r.category.trim() : 'Uncategorized';
-      catMap.set(label, (catMap.get(label) || 0) + 1);
+      // Projects-by-category distribution (live; JS grouping — Prisma groupBy OOMs the compiler here).
+      const categoryRows = await prisma.projects.findMany({ where: whereClause, select: { category: true } });
+      const catMap = new Map<string, number>();
+      for (const r of categoryRows) {
+        const label = r.category && r.category.trim() ? r.category.trim() : 'Uncategorized';
+        catMap.set(label, (catMap.get(label) || 0) + 1);
+      }
+      const projectsByCategory = [...catMap.entries()]
+        .map(([label, value]) => ({ label, value }))
+        .sort((a, b) => b.value - a.value);
+
+      const teamMembersDist = await prisma.project_members.findMany({
+        where: isGlobalAdmin(userRole) ? {} : { project_id: { in: projectIds } },
+        select: { user_id: true },
+        distinct: ['user_id']
+      });
+      Object.assign(body, { totalProjects, teamMembers: teamMembersDist.length, projectsByCategory });
     }
-    const projectsByCategory = [...catMap.entries()]
-      .map(([label, value]) => ({ label, value }))
-      .sort((a, b) => b.value - a.value);
+
+    if (showBugs) {
+      const bugWhere = isGlobalAdmin(userRole) ? {} : { project_id: { in: projectIds } };
+      body.openBugs = await prisma.bugs.count({
+        where: { ...bugWhere, status: { in: ['open', 'new', 'in_progress'] } }
+      });
+    }
+
+    if (!showTasks) return res.status(200).json(body);
 
     const taskWhere = isGlobalAdmin(userRole) ? {} : { board: { projectId: { in: projectIds } } };
-    const bugWhere = isGlobalAdmin(userRole) ? {} : { project_id: { in: projectIds } };
-
     const totalTasks = await prisma.kanban_tasks.count({ where: taskWhere });
-    const openBugs = await prisma.bugs.count({
-      where: { ...bugWhere, status: { in: ['open', 'new', 'in_progress'] } }
-    });
 
     const columns = await prisma.kanban_columns.findMany({
       where: isGlobalAdmin(userRole) ? {} : { board: { projectId: { in: projectIds } } },
@@ -1470,22 +1488,8 @@ export const getGlobalAnalytics = async (req: Request, res: Response) => {
       where: { ...taskWhere, status: { in: completedColumnIds } }
     });
 
-    const teamMembersDist = await prisma.project_members.findMany({
-      where: isGlobalAdmin(userRole) ? {} : { project_id: { in: projectIds } },
-      select: { user_id: true },
-      distinct: ['user_id']
-    });
-    const teamMembers = teamMembersDist.length;
-
-    res.status(200).json({
-      totalProjects,
-      totalTasks,
-      activeTasks,
-      completedTasks,
-      openBugs,
-      teamMembers,
-      projectsByCategory
-    });
+    Object.assign(body, { totalTasks, activeTasks, completedTasks });
+    res.status(200).json(body);
   } catch (error) {
     console.error('Error fetching global analytics:', error);
     res.status(500).json({ error: 'Failed to fetch global analytics' });
