@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { Prisma } from '@prisma/client';
 import prisma from '../config/db.js';
 import { activityService } from '../services/activity.service.js';
+import { notificationService } from '../services/notification.service.js';
 import { calculateSprintStatus, calculateWorkingDays, calculateTeamCapacity } from './kanban.controller.js';
 import { isGlobalAdmin, isDeveloperRole } from '../utils/roles.js';
 import { permissionGranted } from '../utils/salesPermissions.js';
@@ -14,6 +15,27 @@ export {
   normalizeProjectStatus, countProjectStatuses, projectStatusError, isKnownProjectStatus, statusReasonOf,
   type ProjectStatusCounts,
 } from '../utils/projectStatus.js';
+
+/** Personal project notifications: explicit member ids only; the service drops the actor and inactive users. */
+const notifyProjectUsers = (userIds: number[], actorId: unknown, projectId: string, title: string, message: string, type = 'assignment') =>
+  notificationService.createNotifications(userIds, { actorId: Number(actorId), type, title, message, entityType: 'project', entityId: projectId });
+// Best effort: these run around an already-validated write, so a lookup failure
+// must cost the notification, never the request. null = unknown.
+async function memberIdsOf(projectId: string): Promise<number[] | null> {
+  try {
+    return (await prisma.project_members.findMany({ where: { project_id: projectId }, select: { user_id: true } })).map((m) => m.user_id);
+  } catch (e) {
+    console.error('[Project] member lookup for notification failed:', e);
+    return null;
+  }
+}
+async function projectNameOf(projectId: string): Promise<string> {
+  try {
+    return (await prisma.projects.findUnique({ where: { id: projectId }, select: { name: true } }))?.name ?? projectId;
+  } catch {
+    return projectId;
+  }
+}
 
 /**
  * Helper to fetch a project with its members and format it for the frontend
@@ -252,6 +274,8 @@ export const createProject = async (req: Request, res: Response) => {
         description: `Created project '${newProject.name}'`
       });
     }
+    await notifyProjectUsers(newProject.project_members.map((m) => m.user_id), userId, newProject.id,
+      'Added to project', `You were added to the project "${newProject.name}".`);
 
     res.status(201).json({ success: true, data: await formatProject(newProject) });
   } catch (error) {
@@ -353,6 +377,7 @@ export const updateProject = async (req: Request, res: Response) => {
     }
 
     const userId = (req as any).userId;
+    const membersBefore = projectMembersCreate ? await memberIdsOf(id) : null;
     // One transaction: the status change + its reason record, the other fields and
     // the "updated" audit row are saved together or not at all.
     const updatedProject = await prisma.$transaction(async (tx) => {
@@ -371,6 +396,16 @@ export const updateProject = async (req: Request, res: Response) => {
       });
       return p;
     });
+
+    // Newly added members are told they were added; everyone already on the project
+    // hears about a status change. Removed members get nothing further.
+    const membersNow = updatedProject.project_members.map((m) => m.user_id);
+    const added = membersBefore ? membersNow.filter((uid) => !membersBefore.includes(uid)) : []; // unknown before-list → no "added" notices
+    await notifyProjectUsers(added, userId, id, 'Added to project', `You were added to the project "${updatedProject.name}".`);
+    if (statusChanged) {
+      await notifyProjectUsers(membersNow.filter((uid) => !added.includes(uid)), userId, id, 'Project status changed',
+        `"${updatedProject.name}" is now ${projectStatusLabel(updatedProject.status)}.`, 'status_change');
+    }
 
     res.status(200).json({ success: true, message: 'Project updated successfully', data: await formatProject(updatedProject) });
   } catch (error) {
@@ -413,6 +448,9 @@ export const updateProjectStatus = async (req: Request, res: Response) => {
       });
       return tx.projects.findUniqueOrThrow({ where: { id }, select: { id: true, status: true, is_archived: true, updatedAt: true } });
     });
+
+    await notifyProjectUsers((await memberIdsOf(id)) ?? [], (req as any).userId, id, 'Project status changed',
+      `"${existing.name}" is now ${projectStatusLabel(updated.status)}.`, 'status_change');
 
     res.status(200).json({ success: true, message: 'Project status updated', data: { ...updated, reason: parsedReason.reason } });
   } catch (error) {
@@ -640,6 +678,7 @@ export const addProjectMember = async (req: Request, res: Response) => {
         description: `Added a member to the project`
       });
     }
+    await notifyProjectUsers([Number(userId)], actorId, id, 'Added to project', `You were added to the project "${await projectNameOf(id)}".`);
 
     res.status(201).json({ success: true, message: 'Member added successfully', data: { id: newMember.id, project_id: id, userId: Number(userId), role } });
   } catch (error) {
@@ -699,6 +738,7 @@ export const bulkUpdateProjectMembers = async (req: Request, res: Response) => {
   try {
     const id = req.params.id as string;
     const { members } = req.body;
+    const membersBefore = await memberIdsOf(id);
 
     await prisma.$transaction(async (tx) => {
       // Clear existing members
@@ -725,6 +765,10 @@ export const bulkUpdateProjectMembers = async (req: Request, res: Response) => {
         type: 'member_updated',
         description: `Bulk updated project members`
       });
+    }
+    const added = membersBefore ? (Array.isArray(members) ? members : []).map((m: any) => Number(m.userId)).filter((uid: number) => !membersBefore.includes(uid)) : [];
+    if (added.length) {
+      await notifyProjectUsers(added, actorId, id, 'Added to project', `You were added to the project "${await projectNameOf(id)}".`);
     }
 
     res.status(200).json({ success: true, message: 'Members updated successfully' });

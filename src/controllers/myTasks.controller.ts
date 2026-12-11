@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { Prisma } from '@prisma/client';
 import prisma from '../config/db.js';
 import { io } from '../socket.js';
+import { notificationService } from '../services/notification.service.js';
 import { canAccessMyTask, getMyTaskAudience } from '../utils/myTaskAccess.js';
 import { isGlobalAdmin, isExternalUser } from '../utils/roles.js';
 import { destroyCloudinaryFile } from '../utils/cloudinaryFiles.js';
@@ -836,22 +837,16 @@ export const addMyTaskMessage = async (req: Request, res: Response) => {
     // Bump unread badges for audience members who are not actively in the room.
     await emitTaskEvent(taskId, 'mytask_changed', { taskId, action: 'message' }, userId);
 
-    if (validMentions.length > 0) {
-      for (const mId of validMentions) {
-        if (mId === userId) continue;
-        const notification = await prisma.notifications.create({
-          data: {
-            user_id: mId,
-            type: 'mention',
-            title: 'New Mention',
-            message: `${payload.sender?.name || 'Someone'} mentioned you in Task: ${access.task.title}`,
-            entity_type: 'my_task',
-            entity_id: taskId,
-          }
-        });
-        io.to(`user_${mId}`).emit('notification', notification);
-      }
-    }
+    // Through the shared service: emits `new_notification` (what the bell listens
+    // for — the old `notification` event reached nobody), drops self/inactive.
+    await notificationService.createNotifications(validMentions, {
+      actorId: userId,
+      type: 'mention',
+      title: 'New Mention',
+      message: `${payload.sender?.name || 'Someone'} mentioned you in Task: ${access.task.title}`,
+      entityType: 'my_task',
+      entityId: taskId,
+    });
 
     // Push: mentioned users get ONLY the mention push. An attachment-only message
     // gets no chat push — the upload already sent "added a file".

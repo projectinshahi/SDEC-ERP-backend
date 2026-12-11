@@ -1,5 +1,6 @@
 import { Request, Response } from 'express';
 import prisma from '../../config/db.js';
+import { notificationService } from '../../services/notification.service.js';
 
 /** Reads the caller's role permission list (global admins implicitly allowed). */
 async function getRolePermissions(req: Request): Promise<string[]> {
@@ -230,6 +231,33 @@ export const createLeave = async (req: Request, res: Response) => {
 };
 
 /**
+ * Personal notification for a leave decision: ONLY the employee who requested
+ * it (via employees.user_id). Never HR-wide; the decider is excluded. Best
+ * effort — the decision is already saved, so a failure here is only logged.
+ */
+async function notifyLeaveDecision(leaveId: number, decision: 'approved' | 'rejected', actorId: number) {
+  try {
+    const [row] = await prisma.$queryRawUnsafe<any[]>(
+      `SELECT e.user_id, to_char(l.start_date::date, 'YYYY-MM-DD') AS from_d, to_char(l.end_date::date, 'YYYY-MM-DD') AS to_d
+         FROM leaves l JOIN employees e ON e.id = l.employee_id WHERE l.id = $1 LIMIT 1;`,
+      leaveId,
+    );
+    if (!row?.user_id) return;
+    await notificationService.createNotification({
+      userId: Number(row.user_id),
+      actorId,
+      type: 'status_change',
+      title: `Leave ${decision}`,
+      message: `Your leave request (${row.from_d} to ${row.to_d}) was ${decision}.`,
+      entityType: 'leave',
+      entityId: leaveId,
+    });
+  } catch (error) {
+    console.error('[Leave] Decision notification failed:', error);
+  }
+}
+
+/**
  * PATCH /api/hr/leaves/:id/approve
  */
 export const approveLeave = async (req: Request, res: Response) => {
@@ -286,6 +314,7 @@ export const approveLeave = async (req: Request, res: Response) => {
       `,
       leaveId
     );
+    await notifyLeaveDecision(leaveId, 'approved', Number((req as any).userId));
 
     res.status(200).json({
       success: true,
@@ -322,6 +351,7 @@ export const rejectLeave = async (req: Request, res: Response) => {
       `,
       Number(id)
     );
+    await notifyLeaveDecision(Number(id), 'rejected', Number((req as any).userId));
 
     res.status(200).json({
       success: true,

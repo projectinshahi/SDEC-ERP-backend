@@ -1,7 +1,7 @@
 import { Request, Response } from 'express';
 import prisma from '../config/db.js';
 import { activityService } from '../services/activity.service.js';
-import { notificationService } from '../services/notification.service.js';
+import { notificationService, userIdByExactName } from '../services/notification.service.js';
 import { io } from '../socket.js';
 
 /**
@@ -27,11 +27,10 @@ const notifyBugAssignment = async (params: {
     if (!name || name.toLowerCase() === 'unassigned') return;
 
     // Resolve the assignee's display name -> user id
-    const assignee = await prisma.users.findFirst({
-      where: { name },
-      select: { id: true, name: true },
-    });
-    if (!assignee) return;                   // name doesn't map to a known user
+    // Exact, unique, active match only (two users with one name → nobody, not a guess).
+    const assigneeId = await userIdByExactName(name);
+    const assignee = assigneeId ? { id: assigneeId, name } : null;
+    if (!assignee) return;                   // name doesn't map to exactly one user
     if (assignee.id === actorUserId) return; // don't notify yourself
 
     const [actor, project] = await Promise.all([

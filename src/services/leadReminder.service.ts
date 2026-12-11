@@ -96,6 +96,7 @@ export const leadReminderService = {
       // Notify the reminder's owner that a new reminder was created.
       await notificationService.createNotification({
         userId: opts.ownerId,
+        actorId: opts.actorUserId, // the owner scheduling their own reminder isn't told about it
         type: 'assignment',
         title: 'New follow-up reminder',
         message: `${opts.title} — due ${opts.dueDate.toLocaleDateString()}.`,
@@ -155,6 +156,7 @@ export const leadReminderService = {
 
       await notificationService.createNotification({
         userId: opts.ownerId,
+        actorId: opts.actorUserId,
         type: 'assignment',
         title: 'New follow-up task',
         message: `Follow up with ${label} — due ${due.toLocaleDateString()}.`,
@@ -247,7 +249,13 @@ export const leadReminderService = {
         include: { lead: { select: { id: true, title: true } } },
       });
 
+      let sent = 0;
       for (const fu of due) {
+        // Claim the reminder BEFORE notifying: the 15-min sweep and the on-demand
+        // scan can overlap, and read-then-flag let both send the same reminder.
+        const { count } = await prisma.followUp.updateMany({ where: { id: fu.id, reminderNotified: false }, data: { reminderNotified: true } });
+        if (count === 0) continue;
+        sent++;
         const overdue = new Date(fu.scheduledDate) < startOfDay(now);
         await notificationService.createNotification({
           userId: fu.ownerId,
@@ -259,10 +267,9 @@ export const leadReminderService = {
           entityType: 'lead',
           entityId: fu.leadId ?? 0,
         });
-        await prisma.followUp.update({ where: { id: fu.id }, data: { reminderNotified: true } });
       }
 
-      return due.length;
+      return sent;
     } catch (error) {
       console.error('Failed to scan due reminders:', error);
       return 0;

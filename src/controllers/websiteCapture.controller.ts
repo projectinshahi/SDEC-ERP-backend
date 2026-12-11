@@ -199,31 +199,8 @@ export const captureWebsiteLead = async (req: Request, res: Response) => {
       entityId: lead.id,
     });
 
-    // Also notify all other admin/super-admin users
-    const adminUsers = await prisma.users.findMany({
-      where: {
-        OR: [
-          { role: { contains: 'admin', mode: 'insensitive' } },
-          { role: { contains: 'super admin', mode: 'insensitive' } },
-        ],
-        status: 'active',
-        id: { not: ownerId },
-      },
-      select: { id: true },
-    });
-
-    if (adminUsers.length > 0) {
-      await notificationService.createNotifications(
-        adminUsers.map((u) => u.id),
-        {
-          type: 'assignment',
-          title: 'New Website Lead Received',
-          message: `${name}${company ? ` — ${company}` : ''} submitted an enquiry through the website.`,
-          entityType: 'lead',
-          entityId: lead.id,
-        },
-      );
-    }
+    // (No admin broadcast: the owner above is the only recipient. Admin role
+    // does not make someone a recipient of every lead.)
 
     // 12. Success response
     return res.status(201).json({

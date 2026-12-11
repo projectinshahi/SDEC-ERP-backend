@@ -1,5 +1,5 @@
 import prisma from '../config/db.js';
-import { notificationService } from './notification.service.js';
+import { notificationService, permissionHolderIds } from './notification.service.js';
 
 /**
  * Marketing / Content notification DISPATCH service.
@@ -138,37 +138,7 @@ async function resolveApprovers(
   card: { id: number; title: string; owner_id: number | null },
   exceptUserId?: number,
 ): Promise<number[]> {
-  const roles = await prisma.$queryRawUnsafe<{ name: string; permissions: unknown }[]>(
-    'SELECT name, permissions FROM roles;',
-  );
-  const approverRoles = roles
-    .filter((r) => {
-      let perms: string[] = [];
-      try {
-        const raw = r.permissions;
-        perms = Array.isArray(raw) ? (raw as string[]) : JSON.parse(String(raw ?? '[]'));
-      } catch {
-        perms = [];
-      }
-      return Array.isArray(perms) && perms.includes('marketing.content.approve');
-    })
-    .map((r) => String(r.name).toLowerCase());
-  if (!approverRoles.length) return validRecipients([card.owner_id], exceptUserId);
-
-  // `users.role` is a comma-separated list of role names — match ANY of them, so
-  // multi-role users resolve correctly.
-  const users = await prisma.users.findMany({
-    where: { status: 'active' },
-    select: { id: true, role: true },
-  });
-  const ids = users
-    .filter((u) =>
-      String(u.role ?? '')
-        .split(',')
-        .map((r) => r.trim().toLowerCase())
-        .some((r) => approverRoles.includes(r)),
-    )
-    .map((u) => u.id);
+  const ids = await permissionHolderIds('marketing.content.approve');
   const valid = await validRecipients(ids, exceptUserId);
   return valid.length ? valid : validRecipients([card.owner_id], exceptUserId);
 }

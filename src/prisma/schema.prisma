@@ -1101,6 +1101,9 @@ model notifications {
   message     String
   entity_type String   @db.VarChar(50)
   entity_id   Int
+  /// The target id as text. Projects (`prj-…`) and Kanban tasks have string ids
+  /// that entity_id (INT) cannot hold. NULL on rows written before it existed.
+  entity_key  String?  @db.VarChar(100)
   is_read     Boolean  @default(false)
   created_at  DateTime @default(now()) @db.Timestamp(6)
   user        users    @relation(fields: [user_id], references: [id], onDelete: Cascade)

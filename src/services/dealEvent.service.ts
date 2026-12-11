@@ -1,6 +1,7 @@
 import prisma from '../config/db.js';
 import { activityService } from './activity.service.js';
 import { notificationService } from './notification.service.js';
+import { getReportingManagerIds } from '../utils/salesAuth.js';
 
 /**
  * Deal lifecycle events & forecasting helpers.
@@ -65,19 +66,10 @@ export const dealEventService = {
         description: `Deal "${deal.title}" was won 🎉 (${company}).`,
       });
 
-      // Notify the owner + every Sales Manager / Admin.
-      const managers = await prisma.users.findMany({
-        where: {
-          status: 'active',
-          OR: [
-            { role: { contains: 'admin', mode: 'insensitive' } },
-            { role: { contains: 'manager', mode: 'insensitive' } },
-          ],
-        },
-        select: { id: true },
-      });
-      const recipients = new Set<number>([deal.ownerId, ...managers.map((m) => m.id)]);
-      await notificationService.createNotifications([...recipients], {
+      // Notify the owner + the owner's team manager (not every admin/manager).
+      const recipients = [deal.ownerId, ...(await getReportingManagerIds(deal.ownerId))];
+      await notificationService.createNotifications(recipients, {
+        actorId: actorUserId,
         type: 'status_change',
         title: 'Deal won 🎉',
         message: `"${deal.title}" (${company}) was marked Closed Won.`,

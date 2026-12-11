@@ -3,8 +3,8 @@ import multer from 'multer';
 import { v2 as cloudinary } from 'cloudinary';
 import prisma from '../config/db.js';
 import { activityService } from '../services/activity.service.js';
-import { notificationService } from '../services/notification.service.js';
-import { getSalesAuth, isManager } from '../utils/salesAuth.js';
+import { notificationService, permissionHolderIds } from '../services/notification.service.js';
+import { getSalesAuth, isManager, getReportingManagerIds } from '../utils/salesAuth.js';
 
 /**
  * SE-022 — Document Approval Workflow.
@@ -86,19 +86,23 @@ async function uploadToCloudinary(file: Express.Multer.File): Promise<string> {
   });
 }
 
-/** Active Sales Managers + Admins — approval recipients. */
-async function getApproverIds(): Promise<number[]> {
-  const managers = await prisma.users.findMany({
-    where: {
-      status: 'active',
-      OR: [
-        { role: { contains: 'admin', mode: 'insensitive' } },
-        { role: { contains: 'manager', mode: 'insensitive' } },
-      ],
-    },
-    select: { id: true },
-  });
-  return managers.map((m) => m.id);
+/**
+ * Approval recipients = the people who can actually decide: holders of the
+ * `sales.approve` grant (the decision route's gate), narrowed to the
+ * submitter's team manager when that manager is one of them. Previously every
+ * user whose role contained "admin" or "manager" got every request — including
+ * managers in other modules who cannot approve.
+ */
+async function getApproverIds(submitterId: number): Promise<number[]> {
+  try { // runs after the approval row is saved: a lookup failure costs the notification, not the request
+    const holders = await permissionHolderIds('sales.approve');
+    const managers = await getReportingManagerIds(submitterId);
+    const scoped = holders.filter((id) => managers.includes(id));
+    return scoped.length ? scoped : holders;
+  } catch (e) {
+    console.error('[Approvals] approver lookup for notification failed:', e);
+    return [];
+  }
 }
 
 /**
@@ -226,17 +230,15 @@ export const submitApproval = async (req: Request, res: Response) => {
       description: `${actorName} submitted ${docType} "${title}" (${version}) for approval.`,
     });
 
-    // Notify the manager approval queue.
-    const approvers = (await getApproverIds()).filter((mid) => mid !== ctx.userId);
-    if (approvers.length > 0) {
-      await notificationService.createNotifications(approvers, {
+    // Notify the approvers for this submitter (actor excluded by the service).
+    await notificationService.createNotifications(await getApproverIds(ctx.userId), {
+        actorId: ctx.userId,
         type: 'escalation',
         title: 'Document awaiting approval',
         message: `${actorName} submitted ${docType} "${title}" for your approval.`,
         entityType: dealId ? 'deal' : 'lead',
         entityId: (dealId ?? leadId)!,
       });
-    }
 
     res.status(201).json(approval);
   } catch (error) {
@@ -369,16 +371,14 @@ export const resubmitApproval = async (req: Request, res: Response) => {
       description: `${actorName} resubmitted ${approval.docType} "${approval.title}" (${approval.version}).`,
     });
 
-    const approvers = (await getApproverIds()).filter((mid) => mid !== ctx.userId);
-    if (approvers.length > 0) {
-      await notificationService.createNotifications(approvers, {
+    await notificationService.createNotifications(await getApproverIds(approval.submittedById), {
+        actorId: ctx.userId,
         type: 'escalation',
         title: 'Document resubmitted',
         message: `${actorName} resubmitted ${approval.docType} "${approval.title}" for approval.`,
         entityType: approval.dealId ? 'deal' : 'lead',
         entityId: (approval.dealId ?? approval.leadId)!,
       });
-    }
 
     res.json(approval);
   } catch (error) {

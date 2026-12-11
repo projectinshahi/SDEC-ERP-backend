@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { Prisma } from '@prisma/client';
 import prisma from '../config/db.js';
 import { activityService } from '../services/activity.service.js';
+import { notificationService, userIdByExactName } from '../services/notification.service.js';
 import { io } from '../socket.js';
 import { isGlobalAdmin } from '../utils/roles.js';
 
@@ -742,6 +743,27 @@ const generateOriginTaskId = () => {
   return `TID-${num}`;
 };
 
+/**
+ * Personal task notification. The assignee is stored as a NAME string, so it is
+ * resolved only on an exact, unique, active match (userIdByExactName). Only the
+ * CURRENT assignee is notified — a previous assignee stops hearing about the task.
+ */
+async function notifyTaskAssignee(assignee: unknown, actorId: number, taskId: string, type: string, title: string, message: string) {
+  try { // best effort: the task write already succeeded
+    const userId = await userIdByExactName(assignee);
+    if (userId) await notificationService.createNotification({ userId, actorId, type, title, message, entityType: 'task', entityId: taskId });
+  } catch (e) {
+    console.error('[Kanban] task notification failed:', e);
+  }
+}
+async function columnLabel(status: string): Promise<string> {
+  try {
+    return (await prisma.kanban_columns.findUnique({ where: { id: status } }))?.label || status;
+  } catch {
+    return status;
+  }
+}
+
 export const createTask = async (req: Request, res: Response) => {
   try {
     const { title, description, priority, assignee, status, dueDate, storyPoints, boardId } = req.body;
@@ -809,6 +831,9 @@ export const createTask = async (req: Request, res: Response) => {
       if (description) {
         await activityService.extractAndLogMentions(description, userId, undefined, finalTaskId, title);
       }
+    }
+    if (assignee) {
+      await notifyTaskAssignee(assignee, userId, finalTaskId, 'assignment', 'Task assigned to you', `You were assigned the task "${title}".`);
     }
 
     // Return the created task, containing the auto-generated originTaskId
@@ -893,6 +918,21 @@ export const updateTask = async (req: Request, res: Response) => {
 
         if (description !== undefined) {
           await activityService.extractAndLogMentions(description, userId, undefined, id, title || updatedTask.title);
+        }
+      }
+
+      // Assignment change → the NEW assignee only. Otherwise a status / due-date
+      // change → the current assignee. (Actor excluded by the service.)
+      const norm = (v: unknown) => String(v ?? '').trim().toLowerCase();
+      if (assignee !== undefined && norm(assignee) !== norm(oldTask.assignee)) {
+        await notifyTaskAssignee(assignee, userId, id, oldTask.assignee ? 'reassignment' : 'assignment',
+          'Task assigned to you', `You were assigned the task "${updatedTask.title}".`);
+      } else {
+        const changes: string[] = [];
+        if (status !== undefined && status !== oldTask.status) changes.push(`status: ${await columnLabel(status)}`);
+        if (dueDate !== undefined && norm(dueDate) !== norm(oldTask.dueDate)) changes.push(dueDate ? `due date: ${dueDate}` : 'due date removed');
+        if (changes.length) {
+          await notifyTaskAssignee(updatedTask.assignee, userId, id, 'status_change', 'Task updated', `"${updatedTask.title}" — ${changes.join(', ')}.`);
         }
       }
     }
@@ -982,6 +1022,8 @@ export const moveTask = async (req: Request, res: Response) => {
           description: `Moved task '${oldTask.title}' to '${newColumn?.label || targetStatus}'`
         });
       }
+      await notifyTaskAssignee(oldTask.assignee, userId, taskId, 'status_change', 'Task updated',
+        `"${oldTask.title}" moved to ${newColumn?.label || targetStatus}.`);
     }
 
     if (oldTask.board?.projectId) {

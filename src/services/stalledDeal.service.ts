@@ -2,6 +2,7 @@ import prisma from '../config/db.js';
 import { activityService } from './activity.service.js';
 import { notificationService } from './notification.service.js';
 import { CLOSED_DEAL_STAGES } from './dealEvent.service.js';
+import { getReportingManagerIds } from '../utils/salesAuth.js';
 
 /**
  * SE-021 — Stalled Deal Engine.
@@ -67,21 +68,6 @@ export const stalledDealService = {
     return map;
   },
 
-  /** Active Sales Managers + Admins — the "reporting manager" recipients. */
-  async getManagerIds(): Promise<number[]> {
-    const managers = await prisma.users.findMany({
-      where: {
-        status: 'active',
-        OR: [
-          { role: { contains: 'admin', mode: 'insensitive' } },
-          { role: { contains: 'manager', mode: 'insensitive' } },
-        ],
-      },
-      select: { id: true },
-    });
-    return managers.map((m) => m.id);
-  },
-
   /**
    * SE-021.1 + SE-021.2 — flag deals past their stage threshold and notify the
    * owner + reporting managers exactly once per stall window. Logs a
@@ -111,7 +97,6 @@ export const stalledDealService = {
       });
 
       const now = new Date();
-      const managerIds = await this.getManagerIds();
       let alerted = 0;
 
       for (const deal of deals) {
@@ -130,8 +115,9 @@ export const stalledDealService = {
 
           // One alert per stall window (cleared when the deal next moves stage).
           if (!deal.stalledNotifiedAt) {
-            const recipients = new Set<number>([deal.ownerId, ...managerIds]);
-            await notificationService.createNotifications([...recipients], {
+            // Owner + the owner's team manager (was: every admin/manager-role user).
+            const recipients = [deal.ownerId, ...(await getReportingManagerIds(deal.ownerId))];
+            await notificationService.createNotifications(recipients, {
               type: 'escalation',
               title: 'Deal stalled',
               message: `"${deal.title}" has had no movement in ${deal.stage} for ${s.daysInStage} days.`,

@@ -367,6 +367,7 @@ export const createMeeting = async (req: Request, res: Response) => {
     // Send notifications to attendees
     if (attendees && attendees.length > 0) {
       await notificationService.createNotifications(attendees, {
+        actorId: organizerId,
         type: 'meeting',
         title: 'New Meeting Scheduled',
         message: `You have been invited to a new meeting: ${title} on ${new Date(meetingDate).toLocaleDateString()}. ${generatedMeetLink ? 'Join link: ' + generatedMeetLink : ''}`,
@@ -491,6 +492,7 @@ export const updateMeeting = async (req: Request, res: Response) => {
 
     if (attendees && attendees.length > 0) {
       await notificationService.createNotifications(attendees, {
+        actorId: userId,
         type: 'meeting',
         title: 'Meeting Updated',
         message: `The meeting "${title || existingMeeting.title}" has been updated.`,
@@ -551,6 +553,7 @@ export const deleteMeeting = async (req: Request, res: Response) => {
 
     if (existingMeeting && Array.isArray(existingMeeting.attendees) && existingMeeting.attendees.length > 0) {
       await notificationService.createNotifications(existingMeeting.attendees as number[], {
+        actorId: userId,
         type: 'meeting',
         title: 'Meeting Cancelled',
         message: `The meeting "${existingMeeting.title}" has been cancelled.`,

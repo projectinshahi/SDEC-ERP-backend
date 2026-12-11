@@ -4,6 +4,7 @@ import multer from 'multer';
 import prisma from '../config/db.js';
 import { getSalesAuth, can } from '../utils/salesAuth.js';
 import { activityService } from '../services/activity.service.js';
+import { notificationService } from '../services/notification.service.js';
 import {
   EXPENSE_VIEW_KEYS, EXPENSE_CREATE_KEYS, EXPENSE_EDIT_KEYS, EXPENSE_DELETE_KEY,
   EXPENSE_APPROVE_KEY, SETTINGS_KEY, canAny,
@@ -400,7 +401,7 @@ export const decideExpense = async (req: Request, res: Response): Promise<any> =
 
     const existing = await prisma.financeExpense.findFirst({
       where: { id, clientId: { not: null } },
-      select: { id: true, approvalStatus: true, title: true, amount: true, clientId: true },
+      select: { id: true, approvalStatus: true, title: true, amount: true, clientId: true, submittedBy: true, createdBy: true },
     });
     if (!existing) return res.status(404).json({ error: 'Expense not found.' });
 
@@ -434,6 +435,17 @@ export const decideExpense = async (req: Request, res: Response): Promise<any> =
         expenseId: id, decision, amount: Number(existing.amount),
         clientId: existing.clientId, note: note || null,
       },
+    });
+
+    // Personal notification: only the person who submitted (else created) the expense.
+    await notificationService.createNotification({
+      userId: existing.submittedBy ?? existing.createdBy ?? 0,
+      actorId: uid(req),
+      type: 'status_change',
+      title: `Expense ${decision}`,
+      message: `Your expense "${existing.title}" was ${decision}${note ? `: ${note}` : '.'}`,
+      entityType: 'finance_expense',
+      entityId: id,
     });
 
     const [saved] = await loadExpenses({ id });

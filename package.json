@@ -8,7 +8,7 @@
     "dev": "cross-env NODE_ENV=development NODE_OPTIONS=\"--max-old-space-size=8192\" npx prisma generate && cross-env NODE_ENV=development NODE_OPTIONS=\"--max-old-space-size=8192\" npx tsx watch src/server.ts",
     "build": "cross-env NODE_ENV=production NODE_OPTIONS=\"--max-old-space-size=8192\" npx prisma generate && tsc",
     "start": "cross-env NODE_ENV=production node dist/server.js",
-    "test": "npm run test:auth && npm run test:socket-authz && npm run test:rest-authz && npm run test:messages && npm run test:ai && npm run test:projects && npm run test:push",
+    "test": "npm run test:auth && npm run test:socket-authz && npm run test:rest-authz && npm run test:messages && npm run test:ai && npm run test:projects && npm run test:push && npm run test:notifications",
     "test:auth": "npx tsx src/utils/authToken.selfcheck.ts",
     "test:socket-authz": "npx tsx src/socket.authz.selfcheck.ts",
     "test:rest-authz": "npx tsx src/routes.taskDiscussions.authz.selfcheck.ts",
@@ -19,7 +19,8 @@
     "test:project-create": "npx tsx src/routes.projects.create.selfcheck.ts",
     "test:project-status-counts": "npx tsx src/projectStatusCounts.selfcheck.ts",
     "test:project-status": "npx tsx src/routes.projects.status.selfcheck.ts",
-    "test:push": "npx tsx src/services/push.service.selfcheck.ts"
+    "test:push": "npx tsx src/services/push.service.selfcheck.ts",
+    "test:notifications": "npx tsx src/notifications.personal.selfcheck.ts"
   },
   "prisma": {
     "schema": "src/prisma/schema.prisma"

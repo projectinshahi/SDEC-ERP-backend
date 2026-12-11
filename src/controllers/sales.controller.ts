@@ -1322,30 +1322,17 @@ export const createManualLead = async (req: Request, res: Response) => {
       }
     }
 
-    // 7. Notify other Sales/Admin users that a new lead has entered the pipeline.
-    const recipients = await prisma.users.findMany({
-      where: {
-        status: 'active',
-        id: { not: ownerId },
-        OR: [
-          { role: { contains: 'admin', mode: 'insensitive' } },
-          { role: { contains: 'sales', mode: 'insensitive' } },
-        ],
-      },
-      select: { id: true },
+    // 7. Personal notification: only the assigned owner, and only when someone else
+    // created the lead. (This used to broadcast to every admin/sales-role user.)
+    await notificationService.createNotification({
+      userId: leadOwnerId,
+      actorId: ownerId,
+      type: 'assignment',
+      title: 'Lead assigned to you',
+      message: `${actorName} created lead "${lead.title}" and assigned it to you. Source: ${titleCase(source)}.`,
+      entityType: 'lead',
+      entityId: lead.id,
     });
-    if (recipients.length > 0) {
-      await notificationService.createNotifications(
-        recipients.map((u) => u.id),
-        {
-          type: 'assignment',
-          title: 'New Lead Created',
-          message: `${actorName} created lead "${lead.title}". Source: ${titleCase(source)}.`,
-          entityType: 'lead',
-          entityId: lead.id,
-        },
-      );
-    }
 
     // 8. Initial score on creation.
     await leadScoringService.recomputeLeadScore(lead.id);

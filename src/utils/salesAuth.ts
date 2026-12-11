@@ -171,21 +171,6 @@ export async function leadOwnerScopeFilter(
   return requested;
 }
 
-/** Active Admin/Manager-role users — the global reporting-manager heuristic. */
-export async function getGlobalManagerIds(): Promise<number[]> {
-  const managers = await prisma.users.findMany({
-    where: {
-      status: 'active',
-      OR: [
-        { role: { contains: 'admin', mode: 'insensitive' } },
-        { role: { contains: 'manager', mode: 'insensitive' } },
-      ],
-    },
-    select: { id: true },
-  });
-  return managers.map((m) => m.id);
-}
-
 /**
  * Reporting tier — true for ORG-wide report visibility (Admin + Director, i.e.
  * holders of sales.reports.view). Managers are NOT org-wide; they stay team-
@@ -207,8 +192,13 @@ export async function resolveReportScope(ctx: SalesAuthContext): Promise<number[
 }
 
 /**
- * SE-029 — reporting managers for a sales owner: the manager of the team the
- * owner belongs to, else the global manager heuristic. Always excludes the owner.
+ * SE-029 — reporting managers for a sales owner: the manager of the (active)
+ * team the owner belongs to. Always excludes the owner.
+ *
+ * Notification recipients only. There is deliberately NO fallback for an owner
+ * outside any team: it used to return every user whose role contains "admin" or
+ * "manager" (HR/Project managers included), which broadcast that owner's tasks
+ * and deals org-wide. No team = no reporting manager to notify.
  */
 export async function getReportingManagerIds(ownerId: number): Promise<number[]> {
   const membership = await prisma.salesTeamMember.findUnique({
@@ -218,6 +208,5 @@ export async function getReportingManagerIds(ownerId: number): Promise<number[]>
   if (membership?.team && !membership.team.archived) {
     return membership.team.managerId === ownerId ? [] : [membership.team.managerId];
   }
-  const global = await getGlobalManagerIds();
-  return global.filter((id) => id !== ownerId);
+  return [];
 }

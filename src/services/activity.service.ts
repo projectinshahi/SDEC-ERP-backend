@@ -1,5 +1,6 @@
 import prisma from '../config/db.js';
 import { notificationService } from './notification.service.js';
+import { isVisibleUserStatus } from './userLookup.service.js';
 
 interface LogActivityParams {
   actorUserId: number;
@@ -60,63 +61,45 @@ export const activityService = {
 
     if (matches.length === 0) return;
 
-    const uniqueMentions = Array.from(new Set(matches.map((m) => m[1])));
+    const tokens = Array.from(new Set(matches.map((m) => m[1].toLowerCase())));
 
     try {
-      // Find users whose name contains the mentioned text (case-insensitive for robust matching)
-      // Or we can try exact matching. Let's do a loose matching where the name starts with the mention.
+      // EXACT matching only. This used to notify every user whose name merely
+      // CONTAINED the token (`@an` → every Anand/Sanjana/…, inactive users too).
+      // A token now resolves to: the full name written as `@First_Last` /
+      // `@FirstLast`, else a first name that belongs to exactly ONE active user.
+      // Ambiguous or unknown tokens notify nobody.
+      // ponytail: scans all users per mention-bearing message; fine at org scale (tens/hundreds).
+      const candidates = (await prisma.users.findMany({ select: { id: true, name: true, status: true } }))
+        .filter((u) => u.name && isVisibleUserStatus(u.status));
+      const norm = (n: string) => n.trim().toLowerCase().split(/\s+/);
+      const resolved = new Map<number, string>();
+      for (const t of tokens) {
+        const full = candidates.filter((u) => [norm(u.name!).join('_'), norm(u.name!).join('')].includes(t));
+        const first = candidates.filter((u) => norm(u.name!)[0] === t);
+        for (const u of full.length ? full : first.length === 1 ? first : []) resolved.set(u.id, u.name!);
+      }
+      resolved.delete(actorUserId); // never notify yourself
+      if (!resolved.size) return;
 
-      const mentionedUsers = await prisma.users.findMany({
-        where: {
-          OR: uniqueMentions.map(name => ({
-            name: {
-              contains: name,
-              mode: 'insensitive'
-            }
-          }))
-        },
-        select: { id: true, name: true }
-      });
+      const actor = await prisma.users.findUnique({ where: { id: actorUserId }, select: { name: true } });
+      const description = `${actor?.name || 'Someone'} mentioned you in '${contextTitle || 'a discussion'}'`;
 
-      // Filter to just the exact/close matches to avoid false positives from `contains`
-      const exactishMatches = mentionedUsers.filter((u: any) =>
-        uniqueMentions.some((m: any) => u.name?.toLowerCase().includes(m.toLowerCase()))
-      );
+      // Structured target for the click: the task, else a "<Blocker|Bug|Ticket> #<id> Discussion" context.
+      const ref = taskId ? null : contextTitle?.match(/^(blocker|bug|ticket) #(\d+)/i);
+      const entityType = taskId ? 'task' : ref ? ref[1].toLowerCase() : 'discussion';
+      const entityId: number | string = taskId || (ref ? Number(ref[2]) : 0);
 
-      for (const user of exactishMatches) {
-        // Prevent mentioning oneself
-        if (user.id === actorUserId) continue;
-
-        const actor = await prisma.users.findUnique({ where: { id: actorUserId } });
-
-        await this.logActivity({
-          actorUserId,
-          targetUserId: user.id,
-          projectId,
-          taskId,
-          type: 'mention',
-          description: `${actor?.name || 'Someone'} mentioned you in '${contextTitle || 'a discussion'}'`,
-        });
-
-        // Generate a notification if the context is a blocker (extract blocker ID from contextTitle if possible, or use a generic notification)
-        let entityType = 'discussion';
-        let entityId = 0;
-
-        if (contextTitle?.toLowerCase().includes('blocker #')) {
-          const match = contextTitle.match(/blocker #(\d+)/i);
-          if (match && match[1]) {
-            entityType = 'blocker';
-            entityId = parseInt(match[1], 10);
-          }
-        }
-
+      for (const userId of resolved.keys()) {
+        await this.logActivity({ actorUserId, targetUserId: userId, projectId, taskId, type: 'mention', description });
         await notificationService.createNotification({
-          userId: user.id,
+          userId,
+          actorId: actorUserId,
           type: 'mention',
           title: 'You were mentioned',
-          message: `${actor?.name || 'Someone'} mentioned you in '${contextTitle || 'a discussion'}'`,
+          message: description,
           entityType,
-          entityId
+          entityId,
         });
       }
     } catch (error) {

@@ -2385,6 +2385,9 @@ export const initDb = async () => {
     await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS notifications_user_created_idx ON notifications (user_id, created_at DESC);`);
     await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS notifications_user_unread_idx ON notifications (user_id, is_read);`);
     console.log('✅ Notification indexes verified (user+created_at, user+is_read).');
+    // Personal notifications: string target ids (projects `prj-…`, Kanban tasks) that the
+    // INT entity_id cannot hold. Additive + nullable; old rows keep NULL (no backfill).
+    await prisma.$executeRawUnsafe(`ALTER TABLE notifications ADD COLUMN IF NOT EXISTS entity_key VARCHAR(100);`);
 
     /* ── Marketing notification event toggles (single admin setting row) ───────
      * One row (id=1) holding one flag per event type, mirroring the existing
